@@ -193,7 +193,7 @@ func mapUnits(car *scanCar, snames map[string]string, ids map[string][2]string, 
 }
 
 // gatewayLists is the simulated gateway's component list, the DIDs of TAB_RecorDataIdentGatewCompoList
-// in ODIS's gateway ODX, which a Quick scan reads to learn which units the car has. The bit lists
+// in ODIS's gateway ODX, which Detect units reads to learn which units the car has. The bit lists
 // hold one bit per node address (bit 0 of the first byte is node 0), 32 bytes for nodes 0..255; VCDS
 // prints the coded list as the gateway's "GVL", which is used as it is. The other lists hold one
 // entry per unit, in the order of the node address list (2A2E).
@@ -314,7 +314,7 @@ func carFile(car scanCar, source string) string {
 				dids = append(dids, did)
 			}
 			sort.Strings(dids)
-			fmt.Fprintf(&b, "# component list (Quick scan)\n")
+			fmt.Fprintf(&b, "# component list (Detect units)\n")
 			for _, did := range dids {
 				if len(lists[did]) > 0 {
 					fmt.Fprintf(&b, "did %s %s\n", did, spacedHex(lists[did]))
