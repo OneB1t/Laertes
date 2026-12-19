@@ -122,6 +122,8 @@ input[type=text]:focus { outline:1px solid var(--accent); }
 .bar details.inline { display:inline-block; position:relative; }
 .bar details.inline > div { white-space:nowrap; }
 .recipe.othercar > summary { opacity:.7; }
+tr.newfeat td:first-child { border-left:3px solid var(--accent); }
+.flash { outline:2px solid var(--accent); background:var(--bg); }
 .chip.gwchip { border-color:var(--chg); color:var(--chg); font-family:system-ui, sans-serif; }
 .units tbody.ugrp td { font:bold 12px system-ui, sans-serif; color:var(--muted); padding:8px 4px 3px; border-bottom:1px solid var(--line); }
 .units tbody.ugrp[onclick] { cursor:pointer; }
@@ -746,6 +748,14 @@ button.exp { border-color:var(--chg); color:var(--chg); }
       say where they disagree), DV52’s paper on MQB exterior lights, and the Ross-Tech community list of MQB login codes. None of it is
       guaranteed: values differ between unit versions, so back up the coding before a change. Feature-activation codes (FEC/SWaP) and
       ways around SFD, component protection or the immobilizer are not included; a retrofit that needs a bought VW activation says so.</dd>
+    <dt>Feature finder</dt>
+    <dd>In the Recipes tab: every coding option and adaptation channel with a list of values in the units of the loaded vehicle project,
+      read from your ODIS database (the car's own unit variant when ODIS identified it) together with the coding links when the bridge
+      connects. By default it lists only those no recipe names — functions nobody wrote a recipe for — without equipment flags
+      (installed / not installed) and development channels; tick those to see them too. The recipe search filters it as well and finds
+      English and German names (light/Licht/Leuchte, mirror/Spiegel…). <b>Open</b> reads the unit's coding and points at the option, or
+      lists its adaptation channels filtered to that one. What a value does is not always clear from its name: note the old value
+      before changing one.</dd>
     <dt>Automatic platform and model</dt>
     <dd>The Recipes tab follows the connected car (<b>Automatic</b>, the default): its platform from the gateway and central
       electronics part numbers, as below, and its brand and model from the VIN's maker code and the loaded ODIS project's models (or the
@@ -2869,6 +2879,7 @@ function renderUnitDetail() {
 // used to decode the live byte coding of a unit. When the unit's own ODX variant defines none, a
 // definition of a related variant (same unit family) can be chosen instead, with a warning.
 const TEXTUAL_TABLE = 'TAB_RecorDataIdentVariaCodinWritaTextu';
+const ADAPT_TABLE = 'TAB_RecorDataIdentCalibData';  // adaptation channels
 
 async function codingDefinition(u) {
   if (!u.variant) return {note: 'ODIS has not identified the ODX variant of this unit, so its database coding definition is unknown.', borrow: true};
@@ -3814,6 +3825,107 @@ function bcmLampHint(channel) {
     Banks GH &gt; EF &gt; CD &gt; AB: the higher one wins. Light functions, load types and how to set them: <a href="#" onclick="event.preventDefault(); showTab('recipes')">Recipes</a>.</div>`;
 }
 
+// --- Feature finder: every coding option and adaptation channel with choices in the car's units ---
+// Built from the ODIS database with the coding links (buildProjectLinks): per unit (the car's own
+// variant when ODIS identified it), each coding option (byte, bit, length, values) and each
+// adaptation channel whose values are a list. Marked when no recipe of the platform names it, when
+// it only says whether equipment is fitted, and when it is a development/test channel.
+const FEAT_SKIP = /reserved|checksum|\bcrc\b|^unused|not used|dummy|^byte \d+$|^bit \d+$|security|crash|^iso|calibration value|offset|production|\beol\b|manufactur|serial|\bvin\b|^identification|software|hardware|flash|transport mode|^param /i;
+const FEAT_EQUIP = /(^|_|\b)(not[_ ]?)?(installed|present|available|fitted|verbaut|vorhanden|equipped)(\b|_|$)/i;
+const FEAT_DEV = /entwicklung|development|\bxcp\b|mask_error|debug|test[_ ]?mode|engineering|werks|factory[_ ]mode|end_of_line/i;
+function featureCatalog(cats) {
+  const out = [];
+  for (const c of cats) {
+    const a = addrText(c.addr);
+    for (const row of (c.table && c.table.rows) || []) for (const p of row.params || []) {
+      const name = p.long_name || p.name;
+      if (!p.choices || p.choices.length < 2 || FEAT_SKIP.test(name)) continue;
+      out.push({a, unit: c.unit, variant: c.variant, kind: 'coding', name, byte: p.byte_pos, bit: p.bit_pos, len: p.bit_length, choices: p.choices});
+    }
+    for (const row of (c.adapt && c.adapt.rows) || []) {
+      const name = row.long_name || row.name, choices = [...new Set((row.params || []).flatMap(p => p.choices || []))];
+      if (choices.length < 2 || FEAT_SKIP.test(name)) continue;
+      out.push({a, unit: c.unit, variant: c.variant, kind: 'adapt', name, choices: choices.slice(0, 16)});
+    }
+  }
+  for (const f of out) {
+    const ch = f.choices.join(' ');
+    f.equip = FEAT_EQUIP.test(ch) && !/\bactive\b|activated|aktiv/i.test(ch);
+    f.dev = FEAT_DEV.test(f.name);
+  }
+  return out;
+}
+// Which features a recipe of the platform names (its option or channel name, or all its main words).
+let featCovered = null;  // {plat, set of indexes}
+const featNorm = s => String(s || '').toLowerCase().replace(/[_\-.,:()\/]+/g, ' ').replace(/\s+/g, ' ').trim();
+function featCoveredSet() {
+  const plat = recipePlatKey(), fs = (projectLinks && projectLinks.features) || [];
+  if (featCovered && featCovered.plat === plat && featCovered.n === fs.length) return featCovered.set;
+  const corpus = featNorm(recipePlat().recipes.map(r => [r.name, ...r.steps, r.note, ...(r.codes || []).map(c => c.label), ...(r.adapt || []).map(a => a.q)].join(' ')).join(' | '));
+  const set = new Set();
+  fs.forEach((f, i) => {
+    const n = featNorm(f.name), ws = n.split(' ').filter(w => w.length > 3);
+    if (corpus.includes(n) || (ws.length >= 2 && ws.every(w => corpus.includes(w)))) set.add(i);
+  });
+  featCovered = {plat, n: fs.length, set};
+  return set;
+}
+// English and German words for the same thing, so a search finds both (ODIS names are mixed).
+const FEAT_SYN = [['light', 'licht', 'leuchte', 'lamp'], ['mirror', 'spiegel'], ['window', 'fenster', 'fh'], ['door', 'tuer', 'tür'], ['seat', 'sitz'],
+  ['horn', 'hupe'], ['wiper', 'wisch'], ['lock', 'verriegel', 'zv'], ['needle', 'zeiger'], ['sound', 'ton', 'gong', 'chime'], ['belt', 'gurt'],
+  ['heat', 'heiz'], ['fog', 'nebel'], ['brake', 'brems'], ['rain', 'regen'], ['tailgate', 'heck', 'trunk', 'boot'], ['speed', 'geschwind'],
+  ['warning', 'warn'], ['display', 'anzeige'], ['menu', 'menue'], ['comfort', 'komfort'], ['interior', 'innen'], ['turn signal', 'blink', 'indicator']];
+function featMatch(f, q) {
+  if (!q) return true;
+  const t = featNorm([f.a, f.unit, f.name, ...f.choices].join(' '));
+  return q.split(/\s+/).every(w => { const syn = FEAT_SYN.find(s => s.some(x => w.startsWith(x) || x.startsWith(w))); return (syn || [w]).some(x => t.includes(x)); });
+}
+let featOpts = {uncovered: true, equip: false, dev: false};
+try { Object.assign(featOpts, JSON.parse(localStorage.getItem('featOpts') || '{}')); } catch (e) {}
+function setFeatOpt(k, v) { featOpts[k] = v; try { localStorage.setItem('featOpts', JSON.stringify(featOpts)); } catch (e) {} renderFeatures(); }
+function featuresBlockHTML() {
+  return `<details class="recipes" id="featBlock" ${featOpts.open ? 'open' : ''} ontoggle="featOpts.open = this.open; try { localStorage.setItem('featOpts', JSON.stringify(featOpts)); } catch (e) {}">
+    <summary><b>Feature finder</b> <span class="meta">every coding option and adaptation channel of this car's units, from your ODIS database — also those no recipe covers</span></summary>
+    <div class="bar"><label><input type="checkbox" ${featOpts.uncovered ? 'checked' : ''} onchange="setFeatOpt('uncovered', this.checked)"> only those no recipe names</label>
+      <label title="Options that only say whether a part is fitted (installed / not installed)"><input type="checkbox" ${featOpts.equip ? 'checked' : ''} onchange="setFeatOpt('equip', this.checked)"> equipment flags</label>
+      <label title="Development, test and factory channels: leave them alone unless you know them"><input type="checkbox" ${featOpts.dev ? 'checked' : ''} onchange="setFeatOpt('dev', this.checked)"> development channels</label>
+      <span class="meta">The search above filters these too.</span></div>
+    <div id="featList"></div></details>`;
+}
+function renderFeatures() {
+  const el = $('#featList'); if (!el) return;
+  const fs = projectLinks && projectLinks.features;
+  if (!fs) { el.innerHTML = `<div class="meta">${linksBuild ? esc(linksBuild.label) + ' The feature list comes with it.' : 'Built from the ODIS database once the bridge connects with a vehicle project (with the coding links, about a minute).'}</div>`; return; }
+  const cov = featCoveredSet(), q = recipesQ.trim().toLowerCase(), fitted = new Set((units || []).filter(u => unitPresence(u) !== 'absent').map(u => hexAddr(u.id)));
+  const list = fs.map((f, i) => ({f, i})).filter(({f, i}) => (!featOpts.uncovered || !cov.has(i)) && (featOpts.equip || !f.equip) && (featOpts.dev || !f.dev) && featMatch(f, q));
+  const total = fs.length, uncovered = fs.filter((f, i) => !cov.has(i)).length;
+  const byUnit = new Map(); for (const x of list) { const k = x.f.a; if (!byUnit.has(k)) byUnit.set(k, []); byUnit.get(k).push(x); }
+  const LIMIT = 400; let shown = 0;
+  el.innerHTML = `<div class="meta">${total} features in ${projectLinks.units} units of ${esc(projectLinks.project || 'the project')}; ${uncovered} named by no ${esc(recipePlatKey())} recipe. Showing ${list.length}.</div>`
+    + [...byUnit.entries()].sort((x, y) => parseInt(x[0], 16) - parseInt(y[0], 16)).map(([a, xs]) => {
+      if (shown >= LIMIT) return '';
+      const rows = xs.slice(0, Math.max(0, LIMIT - shown)); shown += rows.length;
+      const here = fitted.has(parseInt(a, 16));
+      return `<h2 class="sub">${esc(a)} ${esc(xs[0].f.unit)} <small class="meta">${esc(xs[0].f.variant)} · ${xs.length}${here ? '' : ' · not in this car'}</small></h2><table class="vals">${rows.map(({f, i}) =>
+        `<tr class="${cov.has(i) ? '' : 'newfeat'}"><td>${f.kind === 'coding' ? `coding <span class="mono">byte ${f.byte} bit ${f.bit}${f.len > 1 ? '–' + (f.bit + f.len - 1) : ''}</span>` : 'adaptation'}</td>
+          <td><b>${esc(f.name)}</b> ${trBtn(f.name)}${cov.has(i) ? ' <span class="chip" title="A recipe of this platform names it">in a recipe</span>' : ''}${f.equip ? ' <span class="chip">equipment</span>' : ''}${f.dev ? ' <span class="chip warnchip">development</span>' : ''}</td>
+          <td class="meta">${esc(f.choices.join(' · '))}</td>
+          <td>${here ? `<button class="op" title="${f.kind === 'coding' ? 'Read this unit’s coding and show this option' : 'List this unit’s adaptation channels, filtered to this one'}" onclick="featOpen(${i})">Open</button>` : ''}</td></tr>`).join('')}</table>`;
+    }).join('') + (list.length > LIMIT ? `<div class="meta">… ${list.length - LIMIT} more: search to narrow the list.</div>` : '');
+}
+// Opens a feature in its unit: the coding (scrolled to the option) or the channel list (filtered).
+async function featOpen(i) {
+  const f = projectLinks.features[i], u = (units || []).find(u => addrText(hexAddr(u.id)) === f.a);
+  if (!u) return;
+  showTab('units'); selectUnit(u.index);
+  if (f.kind === 'adapt') { await recipeAdapt(f.name); return; }
+  await op('Reading coding', () => { unitPath = []; unitReport = null; return unitRun(...UNIT_ACTIONS[1]); });
+  const want = featNorm(f.name), hit = [...document.querySelectorAll('#unitDetail td, #unitDetail label, #unitDetail span, #unitDetail b')]
+    .find(e => featNorm(e.textContent) === want) || [...document.querySelectorAll('#unitDetail td, #unitDetail label')].find(e => featNorm(e.textContent).includes(want));
+  if (hit) { hit.scrollIntoView({block: 'center'}); hit.classList.add('flash'); setTimeout(() => hit.classList.remove('flash'), 3000); }
+  else toast(`Coding read; look for “${f.name}” (byte ${f.byte} bit ${f.bit}).`);
+}
+
 // The Recipes tab: the chosen platform's recipes, searchable, with the reference tables of its sources.
 let recipesQ = keptFilter('recipesQ');
 function renderRecipes() {
@@ -3830,7 +3942,8 @@ function renderRecipes() {
       Recipes written for the car’s brand and model come first; those for other models follow, marked. Project units offers a unit’s recipes only when its own part number and the car’s gateway and central electronics show the same platform.</div>
     <div class="meta">${P.recipes.length} recipes from ${P.srcs.map(esc).join('; ')}. ${esc(P.about)} Bytes and bits count from 0, as in VCDS and ODIS.
       Back up the coding before changing it. Open a unit in <b>Project units</b> to apply its coding changes and find its channels.</div>
-    <div class="bar"><input placeholder="Search recipes: function, unit, channel, byte…" value="${esc(recipesQ)}" oninput="recipesQ = keepFilter('recipesQ', this.value); renderRecipeList()" style="max-width:360px"></div>
+    <div class="bar"><input placeholder="Search recipes: function, unit, channel, byte…" value="${esc(recipesQ)}" oninput="recipesQ = keepFilter('recipesQ', this.value); renderRecipeList(); renderFeatures()" style="max-width:360px"></div>
+    ${featuresBlockHTML()}
     <div id="recipeList"></div>
     ${notes.length ? `<h2 class="sub">Reference <small class="meta">${notes.length} notes: systems, part numbers, firmware, procedures</small></h2>${notes.map(n => `<details class="recipe"><summary><b>${esc(n.title)}</b> <span class="meta">${esc(n.source || '')}</span></summary><div class="meta" style="white-space:pre-wrap">${esc(n.text)}</div></details>`).join('')}` : ''}
     <h2 class="sub">Units and login codes <small class="meta">${esc(P.loginSrc)}, without guarantee</small></h2>
@@ -3851,7 +3964,7 @@ function renderRecipes() {
     <h3>Lamp fault channels of a Golf 7 103TSI <small class="meta">(2) Lampendefektbitposition and (3) DTC-DFCC, unique in a BCM: to restore them after a mistake</small></h3>
     <table class="vals"><tr><th>Output</th><th>Pin</th><th>(2)</th><th>(3)</th></tr>${BCM_DEFECT.map(r => `<tr>${r.map(x => `<td class="mono">${esc(x)}</td>`).join('')}</tr>`).join('')}</table>
     <div class="meta">${esc(BCM_PINS)}</div>` : ''}`;
-  renderRecipeList();
+  renderRecipeList(); renderFeatures();
 }
 function renderRecipeList() {
   const el = $('#recipeList'); if (!el) return;
@@ -8722,12 +8835,15 @@ async function buildProjectLinks(o) {
       if (!v) continue;
       const dtcs = (await bridge({action: 'odx_dtcs', ...v})).dtcs;
       const table = await bridge({action: 'odx_table', ...v, table: TEXTUAL_TABLE}).catch(() => null);
-      cats.push({addr: hexAddr(u.id), table, dtcs});
+      const adapt = await bridge({action: 'odx_table', ...v, table: ADAPT_TABLE}).catch(() => null);
+      cats.push({addr: hexAddr(u.id), table, dtcs, adapt, unit: u.sname || '', variant: v.variant || ''});
     } catch (e) { /* unit without database data: skip it */ }
   }
   const pairs = crossUnitLinks(cats);
   if (o.cancelled) return;
-  projectLinks = {pairs, units: cats.length, project: o.project, at: new Date()};
+  projectLinks = {pairs, units: cats.length, project: o.project, at: new Date(), features: featureCatalog(cats)};
+  featCovered = null;
+  if (activeTab === 'recipes') renderRecipes();
   toast(`Coding links: ${pairs.length} between faults and coding settings, ${pairs.filter(p => p.faultAt !== p.optionAt).length} across units, from ${cats.length} units.`);
   renderUnitDetail();
   if (activeTab === 'dtc') renderDtc();
