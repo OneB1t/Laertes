@@ -144,6 +144,26 @@ input[type=text]:focus { outline:1px solid var(--accent); }
 .units details.event .bad { color:var(--warn); font-weight:bold; margin-left:6px; }
 .units details.event .meta { margin-left:6px; }
 .units details.event table.vals { margin:0 0 4px; }
+.dtchead, .units details.dtc > summary.dtcrow { display:grid; grid-template-columns:minmax(78px, 9ch) 7ch 9ch 6ch minmax(0, 1fr) auto; column-gap:10px; align-items:start; }
+.dtchead { font-size:12px; color:var(--muted); padding:2px 9px; }
+.units details.dtc > summary.dtcrow { list-style:none; }
+.units details.dtc > summary.dtcrow::-webkit-details-marker { display:none; }
+.units details.dtc.act { border-left:3px solid var(--warn); }
+.units details.dtc[open] > summary { border-bottom:1px solid var(--line); }
+.units details.dtc .c-code { display:flex; flex-direction:column; }
+.units details.dtc .c-code .meta, .units details.dtc .c-desc .meta { margin-left:0; }
+.units details.dtc .c-desc { display:flex; flex-direction:column; gap:2px; min-width:0; }
+.units details.dtc .dtext { font-size:14px; }
+.units details.dtc .c-act { display:flex; gap:2px; }
+.units details.dtc .c-act a.cp { text-decoration:none; font-weight:bold; }
+.chips { display:flex; flex-wrap:wrap; gap:3px; }
+.chip { border:1px solid var(--line); border-radius:3px; padding:0 5px; font-size:11px; color:var(--muted); white-space:nowrap; }
+.chip.fail { background:var(--warn); border-color:var(--warn); color:#fff; font-weight:bold; }
+.chip.warnchip { border-color:var(--chg); color:var(--chg); }
+.chip.new { border-color:var(--accent); color:var(--accent); font-weight:bold; }
+.dtcgroup { margin:10px 0 14px; }
+.dtcgroup > h3 { display:flex; align-items:center; gap:10px; margin:0 0 4px; font-size:15px; }
+.dtcgroup .gone { color:var(--muted); text-decoration:line-through; font-size:12px; margin:2px 9px; }
 .coverage .ok { color:var(--on); } .coverage .chg { color:var(--chg); } .coverage .bad { color:var(--warn); font-weight:bold; }
 .coverage tr.sel td { font-weight:bold; }
 .units td { font-family:Consolas, monospace; font-size:13px; white-space:nowrap; }
@@ -528,8 +548,11 @@ button.exp { border-color:var(--chg); color:var(--chg); }
     <dt>Scan all</dt>
     <dd>Reads the identification of every listed unit (use it without a gateway, e.g. on a bench).</dd>
     <dt>Scan all unit DTCs</dt>
-    <dd>Reads the fault memory of every listed unit and shows, on every press, how many faults are new (+) or gone (−) since the
-      press before.</dd>
+    <dd>Reads the fault memory of every listed unit and lists the whole car's faults, grouped by unit, in the same rows as a unit's
+      Event memory. Each group has its own <b>Clear DTC codes</b>; <b>Clear all DTCs…</b> clears every unit with faults, and each
+      cleared unit is read again so what is left shows at once. On every press, faults new since the press before are marked
+      <b>NEW</b> (+n in the list) and gone ones are struck through (−n). Units with faults are red in the list. The text log is
+      under <b>Text log</b>, for copy and download.</dd>
     <dt>Coding links across units</dt>
     <dd>Built automatically whenever the bridge connects (and again when another vehicle project is loaded), in the background
       while you work; the top bar shows <b>🔗 Coding links 5/32</b> while it runs (click it for the Rules tab): reads every unit's coding definition and trouble codes from the ODIS database (about a minute) and links
@@ -596,7 +619,11 @@ button.exp { border-color:var(--chg); color:var(--chg); }
       test (older units step through their actuators one after another) on to the next actuator. Output tests move and switch
       parts of the car: keep clear and meet the conditions from the repair information first.</dd>
     <dt>Event memory</dt>
-    <dd>The stored faults: code, text, active or passive, status bits and environment data. Open a fault for <b>general
+    <dd>The stored faults, one row each, active ones first: the code (SAE code, and under it the VW fault number in hex — VCDS
+      lists the same number in decimal), mileage, date and time (— when the unit stored none, such as 01.01.49 00:00:00), the
+      frequency counter, and the status as chips — <b>Active</b> in red (present now) or Passive, the priority, every set status
+      bit and the unlearning counter — over the fault text and the fault type (e.g. <i>NWD: VC_01 Timeout</i>). <b>G</b> searches
+      the web for the fault. Open a row for every status bit and environment value, <b>general
       guidance</b> (repair steps derived from the code) and <b>ODIS guided guidance</b>, which fetches ODIS's guided fault finding
       document — available only after the vehicle is identified and guided fault finding is started in ODIS. <b>Coding that can
       affect this</b> names the coding settings whose name matches the fault, and known cases for a fault at this address, such as
@@ -2363,7 +2390,7 @@ function renderUnitList() {
       const facts = unitFacts(u);
       const answer = scanOf(u.id).responded, state = answer === false ? 'no answer' : u.state;
       return `<tbody class="unit ${u.index === unitSel ? 'sel' : ''} ${known(u.swpnr) ? 'known' : ''}" onclick="selectUnit(${u.index})">
-        <tr><td>${esc(u.id || '')}</td><td>${esc(u.sname || u.repr)}</td><td class="small ${answer === false ? 'bad' : ''}">${esc(state)}</td>
+        <tr><td>${esc(u.id || '')}</td><td class="${u.dtcs ? 'bad' : ''}">${esc(u.sname || u.repr)}</td><td class="small ${answer === false ? 'bad' : ''}">${esc(state)}</td>
           <td class="${u.dtcs ? 'bad' : ''}">${dtcCell(u)}</td></tr>
         ${facts ? `<tr class="facts"><td></td><td colspan="3">${facts}</td></tr>` : ''}</tbody>`;
     }).join('');
@@ -2408,40 +2435,90 @@ function dtcNumber(dtcs, code, text, raw) {
   if (hits.length === 1) return hits[0].number;
   return /^\d+$/.test(String(raw || '').trim()) ? +raw : undefined;
 }
+// UDS DTC status bits (ISO 14229), for when ODIS gives no text for a bit.
+const DTC_BIT_NAMES = ['Test failed', 'Test failed this operation cycle', 'Pending DTC', 'Confirmed DTC',
+  'Test not completed since last clear', 'Test failed since last clear', 'Test not completed this operation cycle', 'Warning indicator requested'];
+const bitName = b => (b.bitPositionText && b.bitPositionText !== '---' && b.bitPositionText.trim()) || DTC_BIT_NAMES[b.bitPosition] || `Status bit ${b.bitPosition}`;
+// The standard VW environment data of a fault, picked out of its detail rows by name (ODIS names
+// them in its language): priority, frequency counter, unlearning counter, mileage, date and time.
+// Units without a clock store 1.1.2000 / 01.01.49 00:00:00: that is "no date", not a date.
+const ENV_FACTS = {priority: /priorit/i, counter: /h(ä|ae|a)ufigkeit|frequen|occurren/i, unlearn: /verlern|unlearn|reset ?counter|heil/i,
+  mileage: /kilometer|mileage|odometer|laufleistung|km.?stand/i, date: /datum|date/i, time: /uhrzeit|^zeit|time$|^time/i};
+const NO_DATE = /^\s*(0?1[.\/-]0?1[.\/-](19|20)?(00|49)|(1949|2000|2049)-01-01)\b/;
+function envFacts(rows) {
+  const f = {};
+  for (const r of rows) {
+    if (r.head || r.value === undefined || r.value === null || r.value === '') continue;
+    for (const [k, re] of Object.entries(ENV_FACTS)) if (f[k] === undefined && re.test(String(r.name || ''))) {
+      if (k === 'time' && f.date !== undefined && f.date.name === r.name) continue;  // one "Date/time" row
+      f[k] = {name: r.name, value: String(r.value).trim(), unit: r.unit || ''};
+      break;
+    }
+  }
+  if (f.date && NO_DATE.test(f.date.value)) { f.noDate = true; delete f.date; delete f.time; }
+  return f;
+}
 function dtcEntries(res, dtcs) {
   const m = (res && res.event_memory) || {};
   return (m.eventMemoryEntries || []).map(e => {
     const infos = e.eventInfos || [], info = t => infos.find(i => i.eventInfoType === t);
     const code = (info('PCODE') || {}).translatedValue || '', err = info('ERROR_CODE') || {};
     const text = err.translatedValue || (err.translatedName || '').replace(/\s+/g, ' ');
+    // The fault type (e.g. "open circuit", "no signal/communication") and its second part.
+    const type = ['ERROR_TYPE_1', 'ERROR_TYPE_2'].map(t => ((info(t) || {}).translatedValue || '').trim())
+      .filter(t => t && t !== '---').join(' · ');
     const bits = (e.dtcStates || []).filter(b => b.bitSet);
-    const details = [...resultRows(infos.filter(i => !['PCODE', 'ERROR_CODE'].includes(i.eventInfoType) && i.translatedValue)),
+    const details = [...resultRows(infos.filter(i => !['PCODE', 'ERROR_CODE', 'ERROR_TYPE_1', 'ERROR_TYPE_2'].includes(i.eventInfoType) && i.translatedValue)),
       ...resultRows(e.environmentData)];
-    return {code, text, bits, details, number: dtcNumber(dtcs, code, text, err.value), active: bits.some(b => b.bitPosition === 0)};
+    return {code, text, type, bits, details, env: envFacts(details), number: dtcNumber(dtcs, code, text, err.value),
+      active: bits.some(b => b.bitPosition === 0)};
   });
 }
 // Identifies a fault across reads, e.g. before and after a coding write.
 const dtcKey = d => `${d.code}|${d.text}`;
 const activeText = d => d.active ? 'active' : 'passive';
 
-// Event memory: one collapsible block per stored fault. The summary shows the DTC, its text and
-// whether it is active; opening it shows every set status bit, the other event details and the
-// environment data. During a retrofit, faults the unit had when it started are listed apart.
+// One fault as a row, in the columns of a DTC reader: code (SAE code over the VW fault number in
+// hex, as VCTool shows it; VCDS writes the same number in decimal), mileage, date and time, the
+// frequency counter, then the status as chips (active in red, priority, every set status bit), the
+// fault text and under it the fault type. Opening the row shows every status bit and environment
+// value, the coding that can cause it and the repair guidance. mark: an extra chip such as NEW.
+const DTC_HEAD = `<div class="dtchead"><span>Code</span><span>Mileage</span><span>Date</span><span title="Frequency counter: how often the fault occurred">Counter</span><span>Description</span><span></span></div>`;
+const vwHex = n => n === undefined || n === null || n === '' || isNaN(+n) ? '' : (+n).toString(16).toUpperCase().padStart(6, '0');
+const webSearch = d => 'https://www.google.com/search?q=' + encodeURIComponent([vcdsCode(d.code) || '', d.text || ''].join(' ').trim());
+function dtcRowHTML(d, addr, links, ei, mark = '') {
+  const e = d.env || {}, v = x => x ? esc(x.value + (x.unit && !x.value.endsWith(x.unit) ? ' ' + x.unit : '')) : '';
+  const rows = [...d.bits.map(b => ({depth: 0, name: `Status bit ${b.bitPosition}: ${bitName(b)}`, value: b.bitValueText})), ...d.details];
+  const chips = [mark,
+    `<span class="chip ${d.active ? 'fail' : ''}" title="${d.active ? 'Status bit 0 set: the fault is present now' : 'Status bit 0 clear: stored, not present now'}">${d.active ? 'Active' : 'Passive'}</span>`,
+    e.priority ? `<span class="chip" title="${esc(e.priority.name)}">Priority ${esc(e.priority.value)}</span>` : '',
+    ...d.bits.filter(b => b.bitPosition !== 0).map(b => `<span class="chip ${b.bitPosition === 7 ? 'warnchip' : ''}">${esc(bitName(b))}</span>`),
+    e.unlearn ? `<span class="chip" title="${esc(e.unlearn.name)}: driving cycles left before the fault erases itself">Unlearn ${esc(e.unlearn.value)}</span>` : ''].join('');
+  const hex = vwHex(d.number);
+  return `<details class="event dtc ${d.active ? 'act' : ''}"><summary class="dtcrow">
+      <span class="c-code"><b class="mono">${esc(d.code || '—')}</b>${hex ? `<span class="mono meta" title="VW fault number (hex); VCDS lists it in decimal: ${esc(d.number)}">${hex}</span>` : ''}</span>
+      <span>${v(e.mileage) || '<span class="meta">—</span>'}</span>
+      <span>${e.date ? `${v(e.date)}${e.time ? '<br>' + v(e.time) : ''}` : `<span class="meta" title="${e.noDate ? 'The unit stored no date (no clock time when the fault was set)' : 'No date in the environment data'}">—</span>`}</span>
+      <span>${v(e.counter) || '<span class="meta">—</span>'}</span>
+      <span class="c-desc"><span class="chips">${chips}</span><span class="dtext">${esc(d.text)} ${trBtn(d.text)}</span>
+        ${d.type ? `<span class="meta dtype">${esc(d.type)}</span>` : ''} ${dtcCodesHTML(d.code, d.number)}</span>
+      <span class="c-act"><a class="cp" href="${esc(webSearch(d))}" target="_blank" rel="noopener" title="Search the web for this fault" onclick="event.stopPropagation()">G</a>
+        <button class="cp" title="Copy this fault with its details" onclick="copyEl(this.closest('details'), event)">⧉</button></span></summary>
+    ${valsTable(rows)}<div class="nocopy">${dtcCodingHTML(links, d.code, d.text, addr, d.number)}${dtcGuidanceHTML(d.code, d.text, ei)}</div></details>`;
+}
+// Active faults first, then by priority (1 is the most severe), then by code.
+const dtcOrder = (a, b) => (b.active - a.active) || ((+(a.env || {}).priority?.value || 99) - (+(b.env || {}).priority?.value || 99)) || String(a.code).localeCompare(String(b.code));
+
+// Event memory: one row per stored fault (dtcRowHTML). During a retrofit, faults the unit had
+// when it started are listed apart.
 function eventMemoryHTML(res, addr, links, dtcs) {
-  const m = res.event_memory, all = dtcEntries(res, dtcs);
-  const block = (d, ei) => {
-    const rows = [...d.bits.map(b => ({depth: 0, name: `Status bit ${b.bitPosition}`, value: b.bitValueText})), ...d.details];
-    return `<details class="event"><summary><span class="mono">${esc(d.code || '—')}</span> ${esc(d.text)} ${trBtn(d.text)}
-      <span class="${d.active ? 'bad' : 'meta'}">${activeText(d)}</span> ${dtcCodesHTML(d.code, d.number)}
-      <button class="cp" title="Copy this fault with its details" onclick="copyEl(this.closest('details'), event)">⧉</button></summary>
-      ${valsTable(rows)}<div class="nocopy">${dtcCodingHTML(links, d.code, d.text, addr, d.number)}${dtcGuidanceHTML(d.code, d.text, ei)}</div></details>`;
-  };
-  const fresh = all.filter(d => !isOld(addr, d)), old = all.filter(d => isOld(addr, d));
-  return `<div class="meta">${res.cleared ? 'Event memory cleared. ' : ''}${fresh.length} stored fault${fresh.length === 1 ? '' : 's'}${old.length ? ` (+${old.length} from before the retrofit, ignored)` : ''}
+  const m = res.event_memory, all = dtcEntries(res, dtcs).sort(dtcOrder);
+  const fresh = all.filter(d => !isOld(addr, d)), old = all.filter(d => isOld(addr, d)), act = fresh.filter(d => d.active).length;
+  return `<div class="meta">${res.cleared ? 'Event memory cleared. ' : ''}${fresh.length} stored fault${fresh.length === 1 ? '' : 's'}${act ? `, <b class="bad">${act} active</b>` : ''}${old.length ? ` (+${old.length} from before the retrofit, ignored)` : ''}
       ${all.length ? `<button class="cp" title="Copy all faults" onclick="copyEl(this.parentElement.nextElementSibling)">⧉ Copy all</button>` : ''}</div>
     ${m.errorMessage ? `<div class="status err">${esc(m.errorMessage)} ${trBtn(m.errorMessage)}</div>` : ''}
-    <div>${fresh.map(block).join('')}${old.length ? `<details class="event old"><summary class="old">${old.length} fault${old.length === 1 ? '' : 's'} from before the retrofit (ignored)</summary>
-      ${old.map((d, i) => block(d, 'old' + i)).join('')}</details>` : ''}</div>`;
+    <div class="dtcs">${all.length ? DTC_HEAD : ''}${fresh.map((d, i) => dtcRowHTML(d, addr, links, i)).join('')}${old.length ? `<details class="event old"><summary class="old">${old.length} fault${old.length === 1 ? '' : 's'} from before the retrofit (ignored)</summary>
+      ${old.map((d, i) => dtcRowHTML(d, addr, links, 'old' + i)).join('')}</details>` : ''}</div>`;
 }
 
 // General repair guidance for a DTC, derived from its standardised OBD-II code structure and
@@ -8733,18 +8810,19 @@ function gatewayComponents(res) {
 const dtcSnap = {};
 function scanAllDtcs() {
   op('Scan all unit DTCs', async o => {
-    const list = scanList(), lines = [];
+    const list = scanList(), lines = [], groups = [];
     let total = 0, added = 0, removed = 0, failed = 0, compared = 0, i = 0;
     for (const u of list) {
       if (o.cancelled) break;
       opLabel(`DTC scan ${++i}/${list.length}: ${u.id} ${u.sname || ''}`);
       const r = await readFaults(u);
-      if (r.err) { markResponded(u, false); failed++; renderUnitList(); continue; }
+      if (r.err) { markResponded(u, false); failed++; renderUnitList(); groups.push({u, err: r.err}); continue; }
       const now = r.faults.filter(d => !isOld(u.id, d)), prev = dtcSnap[u.id], sc = scanOf(u.id);
       total += now.length;
       sc.delta = prev ? {added: now.filter(d => !prev.some(p => dtcKey(p) === dtcKey(d))), removed: prev.filter(p => !now.some(d => dtcKey(d) === dtcKey(p)))} : null;
       dtcSnap[u.id] = now;
       if (sc.delta) { compared++; added += sc.delta.added.length; removed += sc.delta.removed.length; }
+      groups.push({u, faults: r.faults, delta: sc.delta});
       if (now.length || (sc.delta && sc.delta.removed.length)) {
         lines.push(`${u.id} ${u.sname || ''}: ${now.length} fault${now.length === 1 ? '' : 's'}`);
         now.forEach(d => lines.push(`   ${sc.delta && sc.delta.added.includes(d) ? 'NEW  ' : '     '}${d.code} ${d.text} (${activeText(d)})`));
@@ -8754,7 +8832,7 @@ function scanAllDtcs() {
     }
     const summary = `${total} fault${total === 1 ? '' : 's'} in ${i - failed} units${compared ? ` · ${added} new, ${removed} gone since the previous scan` : ''}${failed ? ` · ${failed} did not answer` : ''}${retrofit ? ' · faults from before the retrofit ignored' : ''}${o.cancelled ? ' (stopped)' : ''}`;
     unitsStatus('DTC scan: ' + summary);
-    showReport({title: 'Scan all unit DTCs', text: [`DTC scan ${new Date().toLocaleString()}: ${summary}`, '', ...lines].join('\n'), file: 'DTC-scan'});
+    showReport({title: 'Scan all unit DTCs', summary, groups, text: [`DTC scan ${new Date().toLocaleString()}: ${summary}`, '', ...lines].join('\n'), file: 'DTC-scan'});
   });
 }
 function fullScan() { op('Full scan', async o => showReport(await fullScanRun(scanList(), o))); }
@@ -8850,9 +8928,57 @@ const reportTexts = [];
 function showReport(r) { unitReport = r; showTab('units'); renderUnitDetail(); }
 function reportHTML(r, close = 'unitReport = null; renderUnitDetail()') {
   const id = reportTexts.push(r) - 1;
+  const withFaults = (r.groups || []).filter(g => g.faults && g.faults.some(d => !isOld(g.u.id, d)));
   return `<h1>${esc(r.title)}</h1>
-    <div class="bar">${copyBtn(r.text, 'Copy the log')}<button title="Save this report as a text file" onclick="downloadReport(${id})">Download .txt</button><button onclick="${close}">Close</button></div>
-    <pre class="report">${esc(r.text)}</pre>`;
+    <div class="bar">${copyBtn(r.text, 'Copy the log')}<button title="Save this report as a text file" onclick="downloadReport(${id})">Download .txt</button>
+      ${withFaults.length ? `<button class="op warn" title="Clear the fault memory of every unit listed with faults, one after another" onclick="carClearDtcs()">Clear all DTCs (${withFaults.length} unit${withFaults.length === 1 ? '' : 's'})…</button>` : ''}
+      <button onclick="${close}">Close</button></div>
+    ${r.groups ? carDtcHTML(r) + `<details class="rawjson"><summary>Text log</summary><pre class="report">${esc(r.text)}</pre></details>` : `<pre class="report">${esc(r.text)}</pre>`}`;
+}
+// The whole car's faults, as a DTC reader lists them: a group per unit with faults, headed by its
+// address and name and its own Clear button, the faults as rows (dtcRowHTML; new since the
+// previous scan marked NEW, gone ones struck through), then the units without faults and those
+// that did not answer. Faults from before a retrofit are left out.
+function carDtcHTML(r) {
+  const gs = r.groups, faulty = gs.filter(g => g.faults && g.faults.some(d => !isOld(g.u.id, d)));
+  const clean = gs.filter(g => g.faults && !faulty.includes(g)), dead = gs.filter(g => g.err);
+  const unitName = u => `${esc(u.id || '')} – ${esc(u.sname || u.repr || '')}${known(u.swpnr) ? ` <span class="meta">(${esc(u.swpnr)})</span>` : ''}`;
+  const group = (g, gi) => {
+    const now = g.faults.filter(d => !isOld(g.u.id, d)).sort(dtcOrder), act = now.filter(d => d.active).length;
+    const isNew = d => g.delta && g.delta.added.some(x => dtcKey(x) === dtcKey(d));
+    return `<div class="dtcgroup"><h3><a href="#" onclick="selectUnit(${g.u.index}); return false" title="Open this unit">${unitName(g.u)}</a>
+        <span class="meta">${now.length} fault${now.length === 1 ? '' : 's'}${act ? `, <b class="bad">${act} active</b>` : ''}</span>
+        <button class="op warn" title="Clear the fault memory of this unit, then read it again" onclick="carClearDtcs('${esc(jsStr(g.u.id))}')">Clear DTC codes</button></h3>
+      ${DTC_HEAD}${now.map((d, i) => dtcRowHTML(d, g.u.id, null, `car${gi}_${i}`, isNew(d) ? '<span class="chip new" title="Not there at the previous scan">NEW</span>' : '')).join('')}
+      ${(g.delta ? g.delta.removed : []).map(d => `<div class="gone" title="Gone since the previous scan">${esc(d.code)} ${esc(d.text)}</div>`).join('')}</div>`;
+  };
+  return `<div class="meta">${esc(r.summary || '')}</div>${faulty.length ? '' : '<div class="status">No stored faults.</div>'}
+    ${faulty.map(group).join('')}
+    ${clean.length ? `<div class="meta">No faults: ${clean.map(g => esc(g.u.id + ' ' + (g.u.sname || ''))).join(' · ')}</div>` : ''}
+    ${dead.length ? `<div class="meta bad">Did not answer: ${dead.map(g => esc(g.u.id + ' ' + (g.u.sname || ''))).join(' · ')}</div>` : ''}`;
+}
+// Clears the fault memory of one unit of the car view (addr) or of every unit with faults, reads
+// each again and updates its group, so what remains after clearing shows at once.
+function carClearDtcs(addr) {
+  const r = unitReport; if (!r || !r.groups) return;
+  const gs = r.groups.filter(g => g.faults && g.faults.some(d => !isOld(g.u.id, d)) && (!addr || g.u.id === addr));
+  if (!gs.length) return;
+  if (busy) { toast(`Busy: ${busy.label}.`, true); return; }
+  if (!confirm(`Clear the event memory (all stored DTCs) of ${gs.length === 1 ? `${gs[0].u.sname || ''} ${gs[0].u.id}` : `${gs.length} units`} in the vehicle?`)) return;
+  op('Clearing DTCs', async o => {
+    const errs = [];
+    for (const g of gs) {
+      if (o.cancelled) break;
+      opLabel(`Clearing DTCs: ${g.u.id} ${g.u.sname || ''}`);
+      try { await bridge({action: 'clear_event_memory', address: g.u.id}); }
+      catch (e) { errs.push(`${g.u.id}: ${e.message}`); continue; }
+      const f = await readFaults(g.u);
+      if (f.err) { errs.push(`${g.u.id}: ${f.err}`); continue; }
+      g.faults = f.faults; g.delta = null; dtcSnap[g.u.id] = f.faults.filter(d => !isOld(g.u.id, d));
+    }
+    if (unitReport === r) renderUnitDetail();
+    if (errs.length) toast('Not cleared: ' + errs.join('; '), true);
+  });
 }
 function downloadReport(id) {
   const r = reportTexts[id], d = new Date(), p2 = n => String(n).padStart(2, '0');
