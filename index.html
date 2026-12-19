@@ -121,6 +121,7 @@ input[type=text]:focus { outline:1px solid var(--accent); }
 .units tbody.unit.absent td { color:var(--muted); }
 .bar details.inline { display:inline-block; position:relative; }
 .bar details.inline > div { white-space:nowrap; }
+.recipe.othercar > summary { opacity:.7; }
 .chip.gwchip { border-color:var(--chg); color:var(--chg); font-family:system-ui, sans-serif; }
 .units tbody.ugrp td { font:bold 12px system-ui, sans-serif; color:var(--muted); padding:8px 4px 3px; border-bottom:1px solid var(--line); }
 .units tbody.ugrp[onclick] { cursor:pointer; }
@@ -745,6 +746,12 @@ button.exp { border-color:var(--chg); color:var(--chg); }
       say where they disagree), DV52’s paper on MQB exterior lights, and the Ross-Tech community list of MQB login codes. None of it is
       guaranteed: values differ between unit versions, so back up the coding before a change. Feature-activation codes (FEC/SWaP) and
       ways around SFD, component protection or the immobilizer are not included; a retrofit that needs a bought VW activation says so.</dd>
+    <dt>Automatic platform and model</dt>
+    <dd>The Recipes tab follows the connected car (<b>Automatic</b>, the default): its platform from the gateway and central
+      electronics part numbers, as below, and its brand and model from the VIN's maker code and the loaded ODIS project's models (or the
+      part numbers of its units). Within each section the recipes written for that brand and model come first; recipes written for
+      another model (e.g. <i>Tiguan 1</i> or the Rapid list on an Octavia) follow, marked <b>other model</b>. Recipes that name no
+      model count as fitting. Pick a platform in the list to read another platform's recipes; <b>Show this car’s</b> goes back.</dd>
     <dt>Which platform a unit is</dt>
     <dd>Recipes and login codes are offered for a unit only when its platform is certain. Laertes reads the first three characters of the
       unit’s hardware and software part numbers (5Q0 937 084 → 5Q0) and looks them up in a list of prefixes known for certain (e.g. 5Q0,
@@ -2539,6 +2546,7 @@ async function checkProject(project) {
       projects: names.filter(n => n !== project).slice(0, 3)};
   }
   renderCarNote();
+  if (activeTab === 'recipes') renderRecipes();
 }
 function loadProject(p) {
   op('Loading vehicle project', async () => {
@@ -3654,6 +3662,40 @@ function unitPlatform(u) {
   return {plat: own.plat, why: `${own.plat}: ${own.why}; car ${car.why}.`};
 }
 
+// The connected car's brand (from the VIN's maker code) and model names (from the loaded ODIS project's
+// models in ODIS's vehicle tables, else from the part numbers of its units), to put the recipes
+// written for it first. {brand, models: [lower-case words], text, why}.
+const SCOPE_BRANDS = {skoda: /\bš?s?koda\b|škoda/i, vw: /\b(VW|Volkswagen)\b/i, seat: /\b(Seat|Cupra)\b/i, audi: /\bAudi\b/i};
+const WMI_BRAND = {TMB: 'skoda', TMP: 'skoda', WVW: 'vw', WV1: 'vw', WV2: 'vw', WVG: 'vw', '1VW': 'vw', '3VW': 'vw', '9BW': 'vw', AAV: 'vw', LSV: 'vw', LFV: 'vw',
+  VSS: 'seat', VS6: 'seat', WAU: 'audi', WUA: 'audi', TRU: 'audi', WA1: 'audi'};
+const SCOPE_MODELS = /\b(Golf|Octavia|Rapid|Fabia|Polo|Tiguan|Passat|Leon|Superb|Touran|Kodiaq|Karoq|Kamiq|Scala|Arteon|T-?Roc|T-?Cross|Atlas|Jetta|Scirocco|Ibiza|Arona|Ateca|Tarraco|Touareg|Sharan|Caddy|Beetle|Up|Citigo|Mii|Eos|Yeti|Roomster|ID\.\d|Enyaq|Q2|Q3|Q5|Q7|A1|A3|A4|A5|A6|A7|A8|e-tron)\b/gi;
+const modelWords = s => [...new Set((String(s || '').match(SCOPE_MODELS) || []).map(w => w.toLowerCase().replace('-', '')))];
+const brandOf = s => Object.keys(SCOPE_BRANDS).filter(b => SCOPE_BRANDS[b].test(String(s || '')));
+function carModel() {
+  const vin = carNow && carNow.vin, brand = vin ? WMI_BRAND[vin.slice(0, 3)] || null : null;
+  const project = carNow ? carNow.project : '';
+  let names = vdb && project && vdb.projects[project] ? vdb.projects[project].d || [] : [], why = names.length ? `ODIS project ${project}` : '';
+  if (!names.length) {
+    names = (units || []).map(u => prefixPlatform(known(u.hwpnr) || known(u.swpnr))).filter(p => p && !/shared|gateway/i.test(p.car)).map(p => p.car);
+    if (names.length) why = 'part numbers of its units';
+  }
+  const models = modelWords(names.join(' '));
+  const label = {skoda: 'Škoda', vw: 'VW', seat: 'Seat', audi: 'Audi'}[brand] || '';
+  return {brand, models, text: [label, models.map(m => m[0].toUpperCase() + m.slice(1)).join(' / ')].filter(Boolean).join(' '), why: [brand ? 'VIN ' + vin.slice(0, 3) : '', why].filter(Boolean).join(', ')};
+}
+// Whether a recipe is written for the connected car: true (fits or says nothing about the model),
+// false (another brand or model), from its scope (e.g. "Tiguan 1", "Škoda Octavia", the source's car).
+function recipeForCar(r, m = carModel()) {
+  const s = r.scope || RECIPE_SCOPE[r.id] || '';
+  const bs = brandOf(s), ms = modelWords(s);
+  if (m.brand && bs.length && !bs.includes(m.brand)) return false;
+  if (m.models.length && ms.length && !ms.some(w => m.models.includes(w))) return false;
+  return true;
+}
+// Recipes for the car first, the others after them (in their order), marked.
+const carFirst = (rs, m = carModel()) => [...rs.filter(r => recipeForCar(r, m)), ...rs.filter(r => !recipeForCar(r, m))];
+const otherCarTag = (r, m) => recipeForCar(r, m) ? '' : `<span class="chip" title="Written for ${esc(r.scope || RECIPE_SCOPE[r.id] || '')}, not ${esc(m.text || 'this car')}: check the values on your car">other model</span> `;
+
 // The recipes of the selected unit, under its actions (with step, the coding being edited: the
 // coding changes can be applied to the edit, which is written only with Write to unit…). Only the
 // recipes of the unit's platform, and only when that is certain (unitPlatform).
@@ -3661,7 +3703,7 @@ function unitRecipesHTML(u, step) {
   const a = hexAddr(u.id), det = unitPlatform(u), P = det.plat && RECIPE_PLATFORMS[det.plat];
   if (!P) return Object.values(RECIPE_PLATFORMS).some(x => x.recipes.some(r => recipeAddrs(r).includes(a)))
     ? `<div class="meta recipes"><b>Coding recipes:</b> none offered. ${esc(det.why)}</div>` : '';
-  const list = P.recipes.filter(r => recipeAddrs(r).includes(a));
+  const m = carModel(), list = carFirst(P.recipes.filter(r => recipeAddrs(r).includes(a)), m);
   if (!list.length) return '';
   const usual = (P.logins[addrText(a)] || [])[0];
   const loginBtn = code => loginCodes[u.id] === code ? `<span class="meta">login ${esc(code)} in use</span>`
@@ -3685,7 +3727,7 @@ function unitRecipesHTML(u, step) {
     const login = r.login && partAt(r, {}) === a ? r.login : null;
     if (login && login !== usual) acts += loginBtn(login);
     const others = recipeAddrs(r).filter(x => x !== a).map(addrText);
-    return `<details class="recipe"><summary><b>${esc(r.id)}</b> ${RECIPE_CONFLICTS[r.id] ? '<span class="bad" title="Sources disagree: see the warning inside">⚠</span> ' : ''}${esc(r.name)} <span class="meta">${esc(recipeScope(r, P))}${others.length ? ' · also ' + esc(others.join(', ')) : ''}${login ? ' · login ' + esc(login) : ''}</span></summary>
+    return `<details class="recipe ${recipeForCar(r, m) ? '' : 'othercar'}"><summary><b>${esc(r.id)}</b> ${otherCarTag(r, m)}${RECIPE_CONFLICTS[r.id] ? '<span class="bad" title="Sources disagree: see the warning inside">⚠</span> ' : ''}${esc(r.name)} <span class="meta">${esc(recipeScope(r, P))}${others.length ? ' · also ' + esc(others.join(', ')) : ''}${login ? ' · login ' + esc(login) : ''}</span></summary>
       ${recipeBodyHTML(r)}${acts ? `<div class="bar">${acts}</div>` : ''}</details>`;
   }).join('');
   return `<details class="recipes" ${step ? 'open' : ''}><summary><b>Coding recipes for ${esc(addrText(a))}</b> <span class="meta">(${list.length}) ${esc(P.short)} feature codings and tweaks · all in the <a href="#" onclick="event.preventDefault(); showTab('recipes')">Recipes</a> tab</span></summary>
@@ -3696,7 +3738,7 @@ function unitRecipesHTML(u, step) {
 // shown as a warning on each recipe concerned, until checked on a car.
 // The recipes of other sources that do the same as r (its same field, and the reverse links).
 function recipeSameHTML(r) {
-  const P = recipePlat(), ids = new Set(r.same || []);
+  const P = Object.values(RECIPE_PLATFORMS).find(x => x.recipes.includes(r)) || recipePlat(), ids = new Set(r.same || []);
   for (const x of P.recipes) if ((x.same || []).includes(r.id)) ids.add(x.id);
   const hits = P.recipes.filter(x => ids.has(x.id) && x.id !== r.id);
   return hits.length ? `<div class="meta">Same in another source: ${hits.map(x => `<b>${esc(x.id)}</b> ${esc(x.name)} <span class="meta">(${esc(x.source)})</span>`).join(' · ')}</div>` : '';
@@ -3780,10 +3822,12 @@ function renderRecipes() {
   const notes = [...P.notes, ...(P.sharedNotes ? RECIPE_PLATFORMS['MQB-Evo'].notes.filter(n => /SFD/.test(n.title)) : []), ...RECIPE_GENERAL_NOTES]
     .filter((n, i, a) => a.findIndex(m => m.title === n.title && m.text === n.text) === i);
   el.innerHTML = `<h1>Coding recipes <small class="meta">feature codings and tweaks</small></h1>
-    <div class="bar"><label title="Which recipes and login codes Laertes offers, here and in Project units">Platform <select onchange="setRecipePlatform(this.value)">${Object.entries(RECIPE_PLATFORMS).map(([k, x]) =>
+    <div class="bar"><label title="Which recipes and login codes this tab shows. Automatic follows the connected car.">Platform <select onchange="setRecipePlatform(this.value)">
+      <option value="auto" ${recipePlatform === 'auto' ? 'selected' : ''}>Automatic: this car (${esc(recipePlatKey())})</option>${Object.entries(RECIPE_PLATFORMS).map(([k, x]) =>
       `<option value="${k}" ${k === recipePlatform ? 'selected' : ''}>${esc(x.name)} (${x.recipes.length})</option>`).join('')}</select></label></div>
-    <div class="meta">${(() => { const c = carPlatform(); return c.plat ? `This car: <b>${esc(c.plat)}</b> (${esc(c.why)}).` : `This car’s platform is not certain: ${esc(c.why)}.`; })()}
-      The platform chosen here is for reading only: Project units offers a unit’s recipes only when its own part number and the car’s gateway and central electronics show the same platform.</div>
+    <div class="meta">${(() => { const c = carPlatform(), m = carModel(); return (c.plat ? `This car: <b>${esc(c.plat)}</b>${m.text ? ` · <b>${esc(m.text)}</b>` : ''} (${esc(c.why)}${m.why ? '; ' + esc(m.why) : ''}).` : `This car’s platform is not certain: ${esc(c.why)}.${recipePlatform === 'auto' ? ` Showing ${esc(recipePlatKey())}${recipeAutoLast && c.plat !== recipeAutoLast ? ' (the last car’s)' : ''}.` : ''}`)
+        + (c.plat && recipePlatform !== 'auto' && recipePlatform !== c.plat ? ` <a href="#" onclick="setRecipePlatform('auto'); return false">Show this car’s</a>.` : ''); })()}
+      Recipes written for the car’s brand and model come first; those for other models follow, marked. Project units offers a unit’s recipes only when its own part number and the car’s gateway and central electronics show the same platform.</div>
     <div class="meta">${P.recipes.length} recipes from ${P.srcs.map(esc).join('; ')}. ${esc(P.about)} Bytes and bits count from 0, as in VCDS and ODIS.
       Back up the coding before changing it. Open a unit in <b>Project units</b> to apply its coding changes and find its channels.</div>
     <div class="bar"><input placeholder="Search recipes: function, unit, channel, byte…" value="${esc(recipesQ)}" oninput="recipesQ = keepFilter('recipesQ', this.value); renderRecipeList()" style="max-width:360px"></div>
@@ -3815,10 +3859,10 @@ function renderRecipeList() {
   const text = r => [r.id, r.name, r.at, r.login, recipeScope(r), ...r.steps, r.note, RECIPE_CONFLICTS[r.id], ...(r.codes || []).map(c => c.label), ...(r.adapt || []).map(p => p.q),
     ...recipeAddrs(r).map(a => P.units[addrText(a)])].filter(Boolean).join(' ').toLowerCase();
   const shown = P.recipes.filter(r => !q || q.split(/\s+/).every(w => text(r).includes(w)));
-  const fitted = new Set((units || []).map(u => hexAddr(u.id)));
+  const fitted = new Set((units || []).map(u => hexAddr(u.id))), m = carModel();
   el.innerHTML = Object.entries(P.sections).map(([s, title]) => {
-    const rs = shown.filter(r => r.sec === s);
-    return rs.length ? `<h2 class="sub">${esc(title)} <small class="meta">${esc(P.sectionSource[s] || '')}</small></h2>` + rs.map(r => `<details class="recipe"><summary><b>${esc(r.id)}</b> ${RECIPE_CONFLICTS[r.id] ? '<span class="bad" title="Sources disagree: see the warning inside">⚠</span> ' : ''}${esc(r.name)}
+    const rs = carFirst(shown.filter(r => r.sec === s), m);
+    return rs.length ? `<h2 class="sub">${esc(title)} <small class="meta">${esc(P.sectionSource[s] || '')}</small></h2>` + rs.map(r => `<details class="recipe ${recipeForCar(r, m) ? '' : 'othercar'}"><summary><b>${esc(r.id)}</b> ${otherCarTag(r, m)}${RECIPE_CONFLICTS[r.id] ? '<span class="bad" title="Sources disagree: see the warning inside">⚠</span> ' : ''}${esc(r.name)}
       <span class="meta">${recipeAddrs(r).map(a => `${fitted.has(a) ? `<a href="#" onclick="event.preventDefault(); recipeOpenUnit(${a})" title="Open this unit in Project units">${esc(addrText(a))}</a>` : esc(addrText(a))} ${esc(P.units[addrText(a)] || '')}`).join(', ')}
       · ${esc(recipeScope(r))}${r.login ? ' · login ' + esc(r.login) : ''}</span></summary>${recipeBodyHTML(r)}${r.src ? `<div class="meta">Source: ${esc(r.source || '')} ${esc(r.src)}</div>` : ''}</details>`).join('') : '';
   }).join('') || '<div class="empty">No recipe matches.</div>';
@@ -8442,11 +8486,18 @@ const RECIPE_PLATFORMS = {
 };
 // Notes for every platform: SFD (from the MQB-Evo source) and the general vwcoding.ru notes.
 const RECIPE_GENERAL_NOTES = typeof VWC_GEN_NOTES !== 'undefined' ? VWC_GEN_NOTES.map(n => ({...n, source: 'vwcoding.ru'})) : [];
-let recipePlatform = 'MQB';
-try { recipePlatform = localStorage.getItem('recipePlatform') || 'MQB'; } catch (e) {}
-const recipePlat = () => RECIPE_PLATFORMS[recipePlatform] || RECIPE_PLATFORMS.MQB;
+// 'auto' (the default): the connected car's platform (carPlatform), else the last one seen, else MQB.
+let recipePlatform = 'auto', recipeAutoLast = 'MQB';
+try { recipePlatform = localStorage.getItem('recipePlatform') || 'auto'; recipeAutoLast = localStorage.getItem('recipeAutoLast') || 'MQB'; } catch (e) {}
+function recipePlatKey() {
+  if (recipePlatform !== 'auto') return RECIPE_PLATFORMS[recipePlatform] ? recipePlatform : 'MQB';
+  const c = carPlatform().plat;
+  if (c && RECIPE_PLATFORMS[c] && c !== recipeAutoLast) { recipeAutoLast = c; try { localStorage.setItem('recipeAutoLast', c); } catch (e) {} }
+  return RECIPE_PLATFORMS[recipeAutoLast] ? recipeAutoLast : 'MQB';
+}
+const recipePlat = () => RECIPE_PLATFORMS[recipePlatKey()];
 function setRecipePlatform(p) {
-  recipePlatform = RECIPE_PLATFORMS[p] ? p : 'MQB';
+  recipePlatform = p === 'auto' || RECIPE_PLATFORMS[p] ? p : 'auto';
   try { localStorage.setItem('recipePlatform', recipePlatform); } catch (e) {}
   renderRecipes(); renderUnitDetail();
 }
@@ -10152,6 +10203,7 @@ async function autoDetectUnits(project) {
     entry.text = 'Detecting units: ' + msg;
     renderUnitDetail();
     if (!d.err) checkProject(project);
+    if (activeTab === 'recipes') renderRecipes();
   } catch (e) { entry.kind = 'err'; entry.text = 'Detecting units: ' + e.message; }
   finally {
     if (entry.kind === 'run') entry.kind = 'stop';
