@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -49,5 +50,24 @@ func TestCars(t *testing.T) {
 	s.DeleteCar("WVWZZZAUZEP084018")
 	if l, _ := s.DtcScans("WVWZZZAUZEP084018"); len(l) != 0 {
 		t.Fatalf("scans left: %+v", l)
+	}
+}
+
+// The VCI DLL's counters file is read into VCIStats; a missing or garbled file gives Age -1.
+func TestReadVCIStats(t *testing.T) {
+	old := vciStatsPath
+	defer func() { vciStatsPath = old }()
+	vciStatsPath = filepath.Join(t.TempDir(), "vci-stats.txt")
+	if s := readVCIStats(); s.Age != -1 {
+		t.Fatalf("missing file: %+v", s)
+	}
+	os.WriteFile(vciStatsPath, []byte("123456 1048576 2048 4096 512\r\n"), 0o644)
+	s := readVCIStats()
+	if s.Tick != 123456 || s.TxBytes != 1048576 || s.RxBytes != 2048 || s.TxMsgs != 4096 || s.RxMsgs != 512 || s.Age < 0 {
+		t.Fatalf("stats: %+v", s)
+	}
+	os.WriteFile(vciStatsPath, []byte("garbage"), 0o644)
+	if s := readVCIStats(); s.Age != -1 {
+		t.Fatalf("garbled file: %+v", s)
 	}
 }

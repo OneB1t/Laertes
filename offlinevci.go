@@ -116,6 +116,37 @@ func canTickOffset() int64 {
 
 // canSendPath is where the CAN send tab queues frames for the VCI DLL (offlinevci.c "CAN send"):
 // one command per line, taken and deleted by the DLL while ODIS has the device open.
+// vciStatsPath: the VCI DLL's byte counters (offlinevci.c statsWrite), "<ms> <txBytes> <rxBytes> <txMsgs> <rxMsgs>".
+var vciStatsPath string // set by applyODISProduct: <odisDir>\laertes\vci-stats.txt
+
+// VCIStats is what the VCI DLL counted since ODIS loaded it: the payload bytes and messages it sent and
+// received. Age is how long ago the file was written (ms); -1 when there is none.
+type VCIStats struct {
+	Tick    uint64 `json:"tick"`
+	TxBytes uint64 `json:"txBytes"`
+	RxBytes uint64 `json:"rxBytes"`
+	TxMsgs  uint64 `json:"txMsgs"`
+	RxMsgs  uint64 `json:"rxMsgs"`
+	Age     int64  `json:"age"`
+}
+
+func readVCIStats() VCIStats {
+	s := VCIStats{Age: -1}
+	fi, err := os.Stat(vciStatsPath)
+	if err != nil {
+		return s
+	}
+	b, err := os.ReadFile(vciStatsPath)
+	if err != nil {
+		return s
+	}
+	if n, _ := fmt.Sscan(string(b), &s.Tick, &s.TxBytes, &s.RxBytes, &s.TxMsgs, &s.RxMsgs); n != 5 {
+		return VCIStats{Age: -1}
+	}
+	s.Age = time.Since(fi.ModTime()).Milliseconds()
+	return s
+}
+
 var canSendPath string // set by applyODISProduct: <odisDir>\laertes\can-send.txt
 
 // canFrame is one frame of the CAN send tab: sent once (Ms 0) or every Ms milliseconds, Count

@@ -682,7 +682,7 @@ button.exp { border-color:var(--chg); color:var(--chg); }
           experimental and untested</span>. Choose a flash container (<code>.frf</code>/<code>.odx</code>) or programming
           configuration on the ODIS PC (<b>Browse…</b>) or from your browser (<b>Upload…</b>), then <b>Read / validate
           config</b> (reads only), then <b>Execute</b> (typed confirmation). A progress bar, ODIS's messages, <b>Cancel</b> and
-          <b>Show the log of the last flash</b> (from ODIS's engine.log) follow the job.</li>
+          <b>Show the log of the last flash</b> (from ODIS's engine.log) follow the job. Under the progress bar: the speed in <b>kB/s</b> and the bytes sent and received, measured from the CAN traffic when ODIS uses Laertes's VCI (the virtual VCI, or your VCI with the clamp 15 wake-up or CAN send), with the average and peak at the end; and the time left, estimated from the percentage. On a VCI ODIS uses directly only the time left is shown.</li>
         <li><b>⚠ Data transfer – write data block (experimental)…</b> is ODIS-E's <i>010 Data transfer › Write data block</i>: choose a parameter
           dataset (<code>.xml</code>, or a ZDC container <code>.zip</code> such as <code>09_158.zip</code>) the same way, then
           <b>Read / validate config</b> shows its ZDC part number, content version, the datasets in it and warns when they are for
@@ -9943,6 +9943,7 @@ function flashPanelHTML(step, u) {
     h += `<h2 class="sub">Progress</h2>
       <div class="progress ${cls}"><div style="width:${p.percent || 0}%"></div></div>
       <div class="status ${cls === 'err' ? 'err' : ''}">${p.percent || 0}% · ${esc(mmss)}${p.phase ? ' · ' + esc(p.phase) : ''} — ${esc(p.message || '')}${p.error ? ' — ' + esc(p.error) + ' ' + trBtn(p.error) : ''}</div>
+      ${busHTML(step, p)}
       ${p.status !== 'running' ? protocolHTML(p.protocol) : ''}
       ${p.status === 'running' ? `<div class="bar"><button title="Abort the running flash/dataset job" class="warn" onclick="flashCancel()">Cancel</button>${WRITING_PHASES.includes(p.phase) ? '<span class="meta">Cancelling during programming must be confirmed and may not be possible.</span>' : ''}</div>` : ''}
       ${step.log && step.log.length ? `<h2 class="sub">ODIS messages ${copyBtn(step.log.join('\n'), 'Copy the log')}</h2><pre class="report">${esc(step.log.join('\n'))}</pre>` : ''}`;
@@ -10087,6 +10088,43 @@ async function flashLogShow(step) {
   step.flashLog.next = step.flashLog.start; step.flashLog.lines = [];  // re-read from the start
   await flashLogFetch(step);
 }
+// Speed of a flash or data transfer, from the CAN traffic: the VCI DLL counts the payload bytes it
+// sends and receives (offlinevci.c statsWrite, /api/vci/stats). Only when ODIS talks through
+// Laertes's VCI (the virtual VCI, or the user's VCI with the wake-up or CAN send); otherwise the
+// counters do not move and only the time left (from the percentage) is shown.
+const fmtBytes = n => n >= 1048576 ? (n / 1048576).toFixed(2) + ' MB' : n >= 1024 ? (n / 1024).toFixed(1) + ' kB' : n + ' B';
+const fmtRate = bps => (bps / 1024).toFixed(1) + ' kB/s';
+async function busSample(step) {
+  let s;
+  try { s = await api('GET', '/api/vci/stats'); } catch (e) { return; }
+  if (!s || s.age < 0 || s.age > 5000) { if (step.bus) step.bus.rate = null; return; }  // no counters, or no traffic for 5 s
+  const t = Date.now(), b = s.txBytes + s.rxBytes;
+  const bus = step.bus || (step.bus = {start: b, startTx: s.txBytes, startRx: s.rxBytes, t0: t, samples: [], rate: null, peak: 0});
+  if (b < bus.start) Object.assign(bus, {start: b, startTx: s.txBytes, startRx: s.rxBytes, t0: t, samples: []});  // ODIS reloaded the DLL
+  bus.samples.push({t, b}); while (bus.samples.length > 2 && t - bus.samples[0].t > 4000) bus.samples.shift();
+  const a = bus.samples[0], dt = (t - a.t) / 1000;
+  bus.rate = dt >= 1 ? (b - a.b) / dt : null;
+  if (bus.rate !== null) bus.peak = Math.max(bus.peak, bus.rate);
+  bus.tx = s.txBytes - bus.startTx; bus.rx = s.rxBytes - bus.startRx; bus.total = b - bus.start; bus.secs = (t - bus.t0) / 1000;
+}
+// The speed line of the flash panel: live kB/s and bytes moved, the time left from the percentage,
+// and at the end the average and peak.
+function busHTML(step, p) {
+  const bus = step.bus, out = [];
+  const running = p.status === 'running';
+  if (bus && bus.total > 0) {
+    if (running && bus.rate !== null) out.push(`<b>${fmtRate(bus.rate)}</b>`);
+    out.push(`${fmtBytes(bus.tx)} sent, ${fmtBytes(bus.rx)} received`);
+    if (!running && bus.secs > 0) out.push(`average ${fmtRate(bus.total / bus.secs)}, peak ${fmtRate(bus.peak)}`);
+  }
+  const secs = step.startedAt ? (Date.now() - step.startedAt) / 1000 : 0;
+  if (running && p.percent >= 5 && p.percent < 100 && secs > 10) {
+    const left = Math.round(secs * (100 - p.percent) / p.percent);
+    out.push(`about ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} left`);
+  }
+  if (!out.length) return '';
+  return `<div class="meta" title="${bus ? 'Measured from the CAN traffic through Laertes’s VCI (payload bytes ODIS sent and received)' : 'No CAN traffic through Laertes’s VCI: the speed is measured only when ODIS uses Laertes’s VCI (virtual VCI, or your VCI with the wake-up / CAN send). Time left is estimated from the percentage.'}">${out.join(' · ')}</div>`;
+}
 function flashExecute() {
   const step = curStep(), u = units.find(u => u.index === unitSel), f = FLASH[step.which];
   const path = step.config && step.config.file;  // always the checked file, never the edited field
@@ -10094,7 +10132,7 @@ function flashExecute() {
   const ans = prompt(`${f.label.toUpperCase()} — EXPERIMENTAL, UNTESTED, WRITES TO THE UNIT.\n\n${u.sname} ${u.id}\nFile: ${path}\n\nA wrong or interrupted flash can leave the unit inoperable; recovery may need an online VW/ODIS SVM session. Do not switch off or disconnect during programming.\n\nType the unit name "${u.sname}" to start:`);
   if (ans === null || ans.trim() !== String(u.sname || '').trim()) { toast('Flash cancelled.'); return; }
   op(f.label, async o => {
-    step.log = []; step.startedAt = Date.now();
+    step.log = []; step.startedAt = Date.now(); step.bus = null;
     step.progress = {percent: 0, message: 'Starting…', status: 'running', phase: 'prepare'}; renderUnitDetail();
     const since = await protocolsNow();
     let jid;
@@ -10116,7 +10154,8 @@ function flashExecute() {
       catch (e) { step.progress = {...step.progress, status: 'error', error: e.message, endedAt: Date.now()}; break; }
       if (s.message && s.message !== last) { step.log.push(s.message); last = s.message; }
       step.progress = {percent: s.percent, message: s.message, status: s.status, phase: s.phase, error: s.job_error};
-      opLabel(`${f.label} ${s.percent || 0}%`);
+      await busSample(step);
+      opLabel(`${f.label} ${s.percent || 0}%${step.bus && step.bus.rate !== null ? ' · ' + fmtRate(step.bus.rate) : ''}`);
       if (curStep() === step) renderUnitDetail();
       if (s.status !== 'running') { step.progress.endedAt = Date.now(); break; }
       await sleep(700);

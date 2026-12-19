@@ -65,6 +65,7 @@ func applyODISProduct(p string) {
 	wakeFlagPath = filepath.Join(odisDir, "laertes", "wake.on")
 	offlineCANLogPath = filepath.Join(odisDir, "laertes", "vci-can.log")
 	canSendPath = filepath.Join(odisDir, "laertes", "can-send.txt")
+	vciStatsPath = filepath.Join(odisDir, "laertes", "vci-stats.txt")
 	gsbLogPath = filepath.Join(odisDir, "laertes", "gsb.log")
 }
 

@@ -2154,8 +2154,8 @@ long WINAPI PassThruDisconnect(unsigned long channelId) {
     return STATUS_NOERROR;
 }
 
-long WINAPI PassThruReadMsgs(unsigned long channelId, void *msgs, unsigned long *numMsgs,
-                             unsigned long timeout) {
+static long readMsgsImpl(unsigned long channelId, void *msgs, unsigned long *numMsgs,
+                         unsigned long timeout) {
     if (real.lib) return real.read(channelId, msgs, numMsgs, timeout);
     if (!numMsgs) return ERR_NULL_PARAMETER;
     if (!msgs && *numMsgs) return ERR_NULL_PARAMETER;
@@ -2239,8 +2239,8 @@ long WINAPI PassThruReadMsgs(unsigned long channelId, void *msgs, unsigned long 
     return out ? STATUS_NOERROR : ERR_BUFFER_EMPTY;
 }
 
-long WINAPI PassThruWriteMsgs(unsigned long channelId, void *msgs, unsigned long *numMsgs,
-                              unsigned long timeout) {
+static long writeMsgsImpl(unsigned long channelId, void *msgs, unsigned long *numMsgs,
+                          unsigned long timeout) {
     if (real.lib) return real.write(channelId, msgs, numMsgs, timeout);
 
     if (!numMsgs) return ERR_NULL_PARAMETER;
@@ -2497,4 +2497,57 @@ long WINAPI PassThruIoctl(unsigned long id, unsigned long ioctlId, void *input, 
     default:
         return STATUS_NOERROR;
     }
+}
+// --- Bus throughput -------------------------------------------------------------------------------
+// Every message ODIS sends or receives through this DLL (on the user's VCI, to QEMU or simulated)
+// is counted: its payload bytes (without the 4-byte CAN id) and the message itself, receive and
+// transmit apart; echoes of sent messages (TX_MSG_TYPE) are not counted twice. Every half second the
+// totals go to vci-stats.txt ("<ms> <txBytes> <rxBytes> <txMsgs> <rxMsgs>"), from which Laertes shows
+// the speed of a flash or data transfer in kB/s.
+static volatile LONG64 statTxBytes, statRxBytes, statTxMsgs, statRxMsgs;
+static volatile LONG statLastWrite;
+
+static void statsWrite(void) {
+    LONG now = (LONG)GetTickCount(), last = statLastWrite;
+    if ((unsigned long)(now - last) < 500 || InterlockedCompareExchange(&statLastWrite, now, last) != last) return;
+    char path[MAX_PATH];
+    laertesFile(path, sizeof path, "vci-stats.txt");
+    if (!path[0]) return;
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (f == INVALID_HANDLE_VALUE) return;
+    char buf[128];
+    int n = wsprintfA(buf, "%lu %I64u %I64u %I64u %I64u\r\n", (unsigned long)now,
+                      (unsigned long long)statTxBytes, (unsigned long long)statRxBytes,
+                      (unsigned long long)statTxMsgs, (unsigned long long)statRxMsgs);
+    DWORD w;
+    WriteFile(f, buf, (DWORD)n, &w, 0);
+    CloseHandle(f);
+}
+
+static void statsCount(int tx, const void *msgs, unsigned long n) {
+    if (!msgs || !n) return;
+    const PASSTHRU_MSG *m = (const PASSTHRU_MSG *)msgs;
+    LONG64 bytes = 0, count = 0;
+    for (unsigned long k = 0; k < n; k++) {
+        if (!tx && (m[k].RxStatus & TX_MSG_TYPE)) continue;
+        if (m[k].DataSize > 4) { bytes += m[k].DataSize - 4; count++; }
+    }
+    if (!count) return;
+    InterlockedExchangeAdd64(tx ? &statTxBytes : &statRxBytes, bytes);
+    InterlockedExchangeAdd64(tx ? &statTxMsgs : &statRxMsgs, count);
+    statsWrite();
+}
+
+long WINAPI PassThruReadMsgs(unsigned long channelId, void *msgs, unsigned long *numMsgs,
+                             unsigned long timeout) {
+    long r = readMsgsImpl(channelId, msgs, numMsgs, timeout);
+    if (numMsgs) statsCount(0, msgs, *numMsgs);
+    return r;
+}
+
+long WINAPI PassThruWriteMsgs(unsigned long channelId, void *msgs, unsigned long *numMsgs,
+                              unsigned long timeout) {
+    long r = writeMsgsImpl(channelId, msgs, numMsgs, timeout);
+    if (r == 0 && numMsgs) statsCount(1, msgs, *numMsgs);
+    return r;
 }

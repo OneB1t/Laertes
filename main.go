@@ -19,7 +19,7 @@ import (
 )
 
 // version of Laertes, shown in the web page's top bar.
-const version = "0.9.25"
+const version = "0.9.26"
 
 //go:embed index.html
 var indexHTML []byte
@@ -255,6 +255,10 @@ func routes(store *Store, b *bridge, grp *grpReturns, odis *odisStarter, dataDir
 	// ISO15765 traffic between ODIS and the simulated units.
 	mux.HandleFunc("GET /api/vci/can", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, map[string]any{"lines": readCANLog(), "tickOffset": canTickOffset()}, nil)
+	})
+	// The VCI DLL's byte counters (offlinevci.c statsWrite), for the speed of a flash in kB/s.
+	mux.HandleFunc("GET /api/vci/stats", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, readVCIStats(), nil)
 	})
 	// The simulated car of the virtual VCI (simcar.go): a VCDS Auto-Scan turned into car.txt.
 	mux.HandleFunc("GET /api/vci/car", func(w http.ResponseWriter, r *http.Request) {
@@ -735,7 +739,7 @@ func routes(store *Store, b *bridge, grp *grpReturns, odis *odisStarter, dataDir
 // logRequests logs the page's API calls with their outcome in the console, except the status
 // polls (and /api/bridge, which logs its action itself). A failed call also logs its error text.
 func logRequests(next http.Handler) http.Handler {
-	quiet := []string{"GET /api/odis", "GET /api/vci/can", "GET /api/version", "POST /api/bridge"}
+	quiet := []string{"GET /api/odis", "GET /api/vci/can", "GET /api/vci/stats", "GET /api/version", "POST /api/bridge"}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req := r.Method + " " + r.URL.Path
 		if !strings.HasPrefix(r.URL.Path, "/api/") || slices.Contains(quiet, req) {
