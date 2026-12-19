@@ -682,7 +682,7 @@ button.exp { border-color:var(--chg); color:var(--chg); }
           experimental and untested</span>. Choose a flash container (<code>.frf</code>/<code>.odx</code>) or programming
           configuration on the ODIS PC (<b>Browse…</b>) or from your browser (<b>Upload…</b>), then <b>Read / validate
           config</b> (reads only), then <b>Execute</b> (typed confirmation). A progress bar, ODIS's messages, <b>Cancel</b> and
-          <b>Show the log of the last flash</b> (from ODIS's engine.log) follow the job. Under the progress bar: the speed in <b>kB/s</b> and the bytes sent and received, measured from the CAN traffic when ODIS uses Laertes's VCI (the virtual VCI, or your VCI with the clamp 15 wake-up or CAN send), with the average and peak at the end; and the time left, estimated from the percentage. On a VCI ODIS uses directly only the time left is shown.</li>
+          <b>Show the log of the last flash</b> (from ODIS's engine.log) follow the job. Under the progress bar: the speed in <b>kB/s</b> and the bytes sent and received, measured from the CAN traffic when ODIS uses Laertes's VCI (the virtual VCI, or your VCI with the clamp 15 wake-up or CAN send), with the average and peak at the end; and the time left, estimated from the percentage. On a VCI ODIS uses directly only the time left is shown, unless Settings › <b>Flash speed on any VCI</b> (experimental) is on: then ODIS's own bus monitor counts the frames on the VCI's diagnostic CAN, if the VCI's driver supports monitoring (<b>Test</b> there shows whether it does).</li>
         <li><b>⚠ Data transfer – write data block (experimental)…</b> is ODIS-E's <i>010 Data transfer › Write data block</i>: choose a parameter
           dataset (<code>.xml</code>, or a ZDC container <code>.zip</code> such as <code>09_158.zip</code>) the same way, then
           <b>Read / validate config</b> shows its ZDC part number, content version, the datasets in it and warns when they are for
@@ -1113,7 +1113,7 @@ function laertesLink() {
 const settings = {dtcCheck: true, hideDangerous: true, transLang: 'en', autoTranslate: false, autoStartBridge: true, autoDetect: true, odisProject: '', odisOffline: false, odisVin: '', odisDirectProject: false, odisProduct: 'OE',
   wakeOn: false, wakeId: '3C0', wakeData: '00 00 03 00', wakeE2E: 'C3', wakeMs: 100,
   qemuOn: false, qemuAddr: '127.0.0.1:23040', qemuBus: 4,
-  canSendOwnVci: false, canMessages: []};
+  canSendOwnVci: false, canMessages: [], busMonitor: false};
 async function loadSettings() {
   try { Object.assign(settings, await api('GET', '/api/settings')); } catch (e) {}
   try { geko = await api('GET', '/api/geko'); } catch (e) {}
@@ -2009,6 +2009,16 @@ function renderSettings() {
         The clamp 15 wake-up above routes it the same way, so with the wake-up on this is not needed. The virtual VCI always takes the frames
         (to the QEMU gateway, or only into the trace when it simulates the units).</span></span>
     </label>
+    </section><section class="card"><h2 class="sub">Flash speed on any VCI <small class="meta">experimental</small></h2>
+    <label style="align-items:flex-start" title="ODIS's diagnostic kernel watches the bus of your VCI (ASAM MCD-3D monitoring link) while a flash or data transfer runs">
+      <input type="checkbox" ${settings.busMonitor ? 'checked' : ''} onchange="settings.busMonitor = this.checked; saveSettings()">
+      <span>Measure the speed of a flash on any VCI by monitoring its bus through ODIS.
+        <br><span class="meta">Laertes's own VCI (virtual, or yours with the wake-up / CAN send) is always measured; this is for VCIs ODIS uses
+        directly, such as a VAS 6154. Whether a VCI supports monitoring is up to its driver: press <b>Test</b> with the car connected first.
+        The monitor only listens, but it is new: leave it off for a flash you cannot afford to repeat.</span></span>
+    </label>
+    <div class="bar"><button class="op" onclick="busMonitorTest()" title="Monitor the bus for a moment while the gateway's identification is read, and show what was seen">Test</button></div>
+    <div id="busMonTest"></div>
     </section><section class="card"><h2 class="sub">After a write</h2>
     <label style="align-items:flex-start">
       <input type="checkbox" id="setDtcCheck" ${settings.dtcCheck ? 'checked' : ''} onchange="settings.dtcCheck = this.checked; saveSettings()">
@@ -10094,9 +10104,44 @@ async function flashLogShow(step) {
 // counters do not move and only the time left (from the percentage) is shown.
 const fmtBytes = n => n >= 1048576 ? (n / 1048576).toFixed(2) + ' MB' : n >= 1024 ? (n / 1024).toFixed(1) + ' kB' : n + ' B';
 const fmtRate = bps => (bps / 1024).toFixed(1) + ' kB/s';
+// The bus monitor of ODIS's kernel (bridge bus_monitor, an MCD monitoring link on the VCI's diagnostic
+// CAN): for VCIs ODIS uses directly, when Settings › Flash speed on any VCI is on. It counts frames and
+// their data bytes in both directions together.
+function busMonitorTest() {
+  op('Testing the bus monitor', async () => {
+    const el = $('#busMonTest'), gw = (units || []).find(u => hexAddr(u.id) === 0x19);
+    el.innerHTML = '<div class="meta">Monitoring the bus while the gateway is read…</div>';
+    let start, st, readErr = '';
+    try { start = await bridge({action: 'bus_monitor', op: 'start'}); }
+    catch (e) { el.innerHTML = `<div class="status err">The monitor did not start: ${esc(e.message)}</div>`; return; }
+    try { await bridge({action: 'read_identification', address: gw ? gw.id : '0x0019'}); } catch (e) { readErr = e.message; }
+    await sleep(1500);
+    try { st = await bridge({action: 'bus_monitor', op: 'stop'}); } catch (e) { st = {error: e.message}; }
+    const ok = st.frames > 0;
+    el.innerHTML = `<div class="status ${ok ? '' : 'err'}">${ok ? `Works: ${st.frames} frames, ${fmtBytes(st.bytes)} on ${esc(st.resource || '')} in ${st.seconds} s.`
+        : `No frames seen on ${esc(st.resource || start.resource || '')}: this VCI's driver does not hand frames to the monitor (or the car did not answer${readErr ? ': ' + esc(readErr) : ''}).`}</div>
+      ${(st.notes || []).length ? `<div class="meta">${(st.notes || []).map(esc).join(' · ')}</div>` : ''}${st.error ? `<div class="meta bad">${esc(st.error)}</div>` : ''}
+      ${(st.sample || []).length ? `<pre class="report">${esc(st.sample.join('\n'))}</pre>` : ''}`;
+  });
+}
+async function busMonitorStart(step) {
+  if (!settings.busMonitor) return;
+  try { const v = await api('GET', '/api/vci/stats'); if (v && v.age >= 0 && v.age < 5000) return; } catch (e) {}  // Laertes's VCI counts already
+  try { const r = await bridge({action: 'bus_monitor', op: 'start'}); step.busMon = {resource: r.resource}; }
+  catch (e) { step.busMon = {error: e.message}; }
+}
+async function busMonitorStop(step) {
+  if (!step.busMon || step.busMon.error) return;
+  try { await bridge({action: 'bus_monitor', op: 'stop'}); } catch (e) {}
+}
 async function busSample(step) {
   let s;
-  try { s = await api('GET', '/api/vci/stats'); } catch (e) { return; }
+  if (step.busMon && !step.busMon.error) {  // the kernel's bus monitor: frames of both directions together
+    try { const m = await bridge({action: 'bus_monitor', op: 'status'}); s = {age: 0, txBytes: m.bytes || 0, rxBytes: 0}; step.busMon.frames = m.frames; if (m.error) step.busMon.error = m.error; }
+    catch (e) { return; }
+  } else {
+    try { s = await api('GET', '/api/vci/stats'); } catch (e) { return; }
+  }
   if (!s || s.age < 0 || s.age > 5000) { if (step.bus) step.bus.rate = null; return; }  // no counters, or no traffic for 5 s
   const t = Date.now(), b = s.txBytes + s.rxBytes;
   const bus = step.bus || (step.bus = {start: b, startTx: s.txBytes, startRx: s.rxBytes, t0: t, samples: [], rate: null, peak: 0});
@@ -10114,7 +10159,7 @@ function busHTML(step, p) {
   const running = p.status === 'running';
   if (bus && bus.total > 0) {
     if (running && bus.rate !== null) out.push(`<b>${fmtRate(bus.rate)}</b>`);
-    out.push(`${fmtBytes(bus.tx)} sent, ${fmtBytes(bus.rx)} received`);
+    out.push(step.busMon && !step.busMon.error ? `${fmtBytes(bus.total)} on the bus (monitor)` : `${fmtBytes(bus.tx)} sent, ${fmtBytes(bus.rx)} received`);
     if (!running && bus.secs > 0) out.push(`average ${fmtRate(bus.total / bus.secs)}, peak ${fmtRate(bus.peak)}`);
   }
   const secs = step.startedAt ? (Date.now() - step.startedAt) / 1000 : 0;
@@ -10123,7 +10168,8 @@ function busHTML(step, p) {
     out.push(`about ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} left`);
   }
   if (!out.length) return '';
-  return `<div class="meta" title="${bus ? 'Measured from the CAN traffic through Laertes’s VCI (payload bytes ODIS sent and received)' : 'No CAN traffic through Laertes’s VCI: the speed is measured only when ODIS uses Laertes’s VCI (virtual VCI, or your VCI with the wake-up / CAN send). Time left is estimated from the percentage.'}">${out.join(' · ')}</div>`;
+  if (step.busMon && step.busMon.error) out.push(`bus monitor: ${esc(step.busMon.error)}`);
+  return `<div class="meta" title="${step.busMon && !step.busMon.error ? 'Measured by ODIS’s bus monitor on ' + esc(step.busMon.resource || 'the VCI') + ' (data bytes of every frame, both directions)' : bus ? 'Measured from the CAN traffic through Laertes’s VCI (payload bytes ODIS sent and received)' : 'No CAN traffic through Laertes’s VCI: the speed is measured only when ODIS uses Laertes’s VCI (virtual VCI, or your VCI with the wake-up / CAN send). Time left is estimated from the percentage.'}">${out.join(' · ')}</div>`;
 }
 function flashExecute() {
   const step = curStep(), u = units.find(u => u.index === unitSel), f = FLASH[step.which];
@@ -10132,7 +10178,8 @@ function flashExecute() {
   const ans = prompt(`${f.label.toUpperCase()} — EXPERIMENTAL, UNTESTED, WRITES TO THE UNIT.\n\n${u.sname} ${u.id}\nFile: ${path}\n\nA wrong or interrupted flash can leave the unit inoperable; recovery may need an online VW/ODIS SVM session. Do not switch off or disconnect during programming.\n\nType the unit name "${u.sname}" to start:`);
   if (ans === null || ans.trim() !== String(u.sname || '').trim()) { toast('Flash cancelled.'); return; }
   op(f.label, async o => {
-    step.log = []; step.startedAt = Date.now(); step.bus = null;
+    step.log = []; step.startedAt = Date.now(); step.bus = null; step.busMon = null;
+    await busMonitorStart(step);
     step.progress = {percent: 0, message: 'Starting…', status: 'running', phase: 'prepare'}; renderUnitDetail();
     const since = await protocolsNow();
     let jid;
@@ -10143,7 +10190,7 @@ function flashExecute() {
       step.flashLog = {start: r.log_offset, next: r.log_offset, lines: [], lastFlash: true};
       try { localStorage.setItem(FLASH_LOG_KEY, String(r.log_offset)); } catch (e) { /* storage unavailable */ }
     }
-    catch (e) { step.progress = {percent: 0, status: 'error', error: e.message, endedAt: Date.now()}; renderUnitDetail(); throw e; }
+    catch (e) { step.progress = {percent: 0, status: 'error', error: e.message, endedAt: Date.now()}; await busMonitorStop(step); renderUnitDetail(); throw e; }
     step.jobId = jid;
     o.onCancel = () => flashCancel(true);  // top-bar Stop routes to the same confirmed-cancel rule
     let last = '', polls = 0;
@@ -10160,6 +10207,7 @@ function flashExecute() {
       if (s.status !== 'running') { step.progress.endedAt = Date.now(); break; }
       await sleep(700);
     }
+    await busMonitorStop(step);
     await sleep(1000);  // let ODIS write its last entries
     await flashLogFetch(step).catch(() => {});
     step.progress.protocol = await protocolSince(since, step.progress.status === 'done' ? 10 : 4);

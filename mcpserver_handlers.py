@@ -3503,7 +3503,153 @@ def handle_job_next(cmd):
         return {"ok": True, "job_id": jid}
 
 
+
+# --- Bus monitor: bytes on the bus of any VCI (ASAM MCD-3D monitoring link) ----------------------
+# ODIS's MCD kernel can monitor an interface resource (a bus of the VCI) independently of the
+# diagnostics running on it: createMonitoringLink + start, then fetchMonitoringFrames returns the
+# frames seen since the last fetch as text. A background thread fetches them and counts frames and
+# data bytes, so the page can show the speed of a flash whatever VCI ODIS uses. Experimental: whether
+# a VCI driver supports monitoring is up to its D-PDU API.
+_BUSMON = {"link": None, "thread": None, "stop": False}
+
+
+def _mcd_server():
+    context = get_context()
+    ref = context.getServiceReference("de.volkswagen.odis.vaudas.ecucomframework.IEcuComMngmtService")
+    if ref is None:
+        raise Exception("IEcuComMngmtService not found")
+    try:
+        return read_field(context.getService(ref).getInstance(), "framework").getMcdServer()
+    finally:
+        context.ungetService(ref)
+
+
+def _mcd_system():
+    server = _mcd_server()
+    for name in ("getMcdSystem", "getMCDSystem", "getSystem"):
+        try:
+            return getattr(server, name)()
+        except (AttributeError, Exception, Throwable):
+            pass
+    try:
+        return read_field(server, "mcdSystem")
+    except (Exception, Throwable):
+        raise Exception("MCD system not reachable from %s (methods: %s)" % (
+            server.getClass().getName(), ", ".join(sorted(set(m.getName() for m in server.getClass().getMethods())))))
+
+
+def _bus_resources():
+    out = []
+    system = _mcd_system()
+    for intf in mcd_items(system.getConnectedInterfaces()):
+        name = ""
+        try:
+            name = intf.getShortName()
+        except (Exception, Throwable):
+            pass
+        for res in mcd_items(intf.getInterfaceResources()):
+            item = {"interface": name, "resource": None, "obj": res}
+            try:
+                item["resource"] = res.getShortName()
+            except (Exception, Throwable):
+                item["resource"] = unicode(res)
+            out.append(item)
+    return out
+
+
+def _frame_bytes(text):
+    """Data bytes of one monitored frame, from its text: the hex pairs after the first token (the id)."""
+    parts = re.findall(r"[0-9A-Fa-f]{2}", text.split(" ", 1)[1] if " " in text else text)
+    return len(parts)
+
+
+def handle_bus_monitor(cmd):
+    op = cmd.get("op", "status")
+    m = _BUSMON
+    if op == "resources":
+        return {"ok": True, "resources": [{"interface": r["interface"], "resource": r["resource"]} for r in _bus_resources()]}
+    if op == "start":
+        if m.get("link") is not None:
+            return {"ok": True, "already": True, "resource": m.get("resource")}
+        want = (cmd.get("resource") or "").lower()
+        allres = _bus_resources()
+        res = [r for r in allres if want and want in (r["resource"] or "").lower()]
+        # Without a choice: the diagnostic CAN (pins 6/14) of the UDS protocol, else any CAN, else the first.
+        res = res or [r for r in allres if re.search(r"UDS.*CAN|CAN.*UDS", r["resource"] or "", re.I)] \
+            or [r for r in allres if "CAN" in (r["resource"] or "").upper()] or allres
+        if not res:
+            return {"ok": False, "error": "no interface resource %s" % (want or "")}
+        r = res[0]
+        link = mcd_project().createMonitoringLink(r["obj"])
+        notes = []
+        # Without a filter a VCI may pass nothing: one pass filter that compares no bytes passes every frame.
+        try:
+            f = link.getMessageFilters().addByFilterType(26367)  # MCDMessageFilterType.ePASS
+            f.setFilterCompareSize(0)
+            f.enableMessageFilter(True)
+            notes.append("pass filter set")
+        except (Exception, Throwable) as e:
+            notes.append("no pass filter: %s" % error_text(e))
+        try:
+            link.setTimeToFireEvent(200)
+        except (Exception, Throwable):
+            pass
+        try:
+            link.start()
+        except (Exception, Throwable) as e:
+            # Some drivers support no message filtering at all ("Message filtering not supported").
+            notes.append("start with filter refused: %s" % error_text(e))
+            link.getMessageFilters().removeAll()
+            try:
+                link.start()
+            except (Exception, Throwable):
+                try:
+                    mcd_project().removeMonitoringLink(link)
+                except (Exception, Throwable):
+                    pass
+                raise
+            notes.append("started without filter")
+        run = object()  # this run: a thread of an earlier run stops when it sees another
+        m.update({"link": link, "run": run, "resource": r["resource"], "frames": 0, "bytes": 0, "fetches": 0, "sample": [],
+                  "error": None, "started": time.time(), "stop": False, "notes": notes})
+
+        def loop():
+            while not m["stop"] and m.get("run") is run:
+                try:
+                    got = link.fetchMonitoringFrames(2000)
+                    m["fetches"] += 1
+                    for i in range(got.getCount()):
+                        t = unicode(got.getItemByIndex(i))
+                        m["frames"] += 1
+                        m["bytes"] += _frame_bytes(t)
+                        if len(m["sample"]) < 8:
+                            m["sample"].append(t[:200])
+                except (Exception, Throwable) as e:
+                    m["error"] = error_text(e)
+                time.sleep(0.2)
+        th = threading.Thread(target=loop)
+        th.setDaemon(True)
+        th.start()
+        m["thread"] = th
+        return {"ok": True, "resource": r["resource"]}
+    if op == "stop":
+        link = m.get("link")
+        m["stop"] = True
+        m["run"] = None
+        if link is not None:
+            try:
+                link.stop()
+                mcd_project().removeMonitoringLink(link)
+            except (Exception, Throwable) as e:
+                m["error"] = error_text(e)
+        m["link"] = None
+    return {"ok": True, "running": m.get("link") is not None, "resource": m.get("resource"), "frames": m.get("frames", 0),
+            "bytes": m.get("bytes", 0), "fetches": m.get("fetches", 0), "error": m.get("error"),
+            "seconds": round(time.time() - m["started"], 1) if m.get("started") else 0, "sample": m.get("sample", []),
+            "notes": m.get("notes", [])}
+
 HANDLERS = {
+    "bus_monitor": handle_bus_monitor,
     "_debug": handle__debug,
     "gfs_explore": handle_gfs_explore,
     "gf_identify": handle_gf_identify,
