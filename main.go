@@ -19,7 +19,7 @@ import (
 )
 
 // version of Laertes, shown in the web page's top bar.
-const version = "0.9.20"
+const version = "0.9.21"
 
 //go:embed index.html
 var indexHTML []byte
@@ -563,6 +563,64 @@ func routes(store *Store, b *bridge, grp *grpReturns, odis *odisStarter, dataDir
 			return
 		}
 		reply(w, nil, store.SetSettings(body))
+	})
+	// Cars Laertes saw: their state (units found, identification, faults) and DTC scans (cars.go).
+	mux.HandleFunc("GET /api/cars", func(w http.ResponseWriter, r *http.Request) {
+		v, err := store.Cars()
+		reply(w, v, err)
+	})
+	mux.HandleFunc("GET /api/cars/{key}", func(w http.ResponseWriter, r *http.Request) {
+		v, err := store.CarState(r.PathValue("key"))
+		reply(w, v, err)
+	})
+	mux.HandleFunc("PUT /api/cars/{key}", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Project string          `json:"project"`
+			State   json.RawMessage `json:"state"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&in); err != nil || len(in.State) == 0 || r.PathValue("key") == "" {
+			http.Error(w, "need {project, state}", http.StatusBadRequest)
+			return
+		}
+		reply(w, nil, store.SetCarState(r.PathValue("key"), in.Project, in.State))
+	})
+	mux.HandleFunc("DELETE /api/cars/{key}", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, nil, store.DeleteCar(r.PathValue("key")))
+	})
+	mux.HandleFunc("GET /api/cars/{key}/dtc-scans", func(w http.ResponseWriter, r *http.Request) {
+		v, err := store.DtcScans(r.PathValue("key"))
+		reply(w, v, err)
+	})
+	mux.HandleFunc("POST /api/cars/{key}/dtc-scans", func(w http.ResponseWriter, r *http.Request) {
+		var d DtcScan
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&d); err != nil {
+			http.Error(w, "need a DTC scan", http.StatusBadRequest)
+			return
+		}
+		d.Car, d.ID = r.PathValue("key"), 0
+		err := store.AddDtcScan(&d)
+		reply(w, map[string]int64{"id": d.ID}, err)
+	})
+	mux.HandleFunc("GET /api/dtc-scans/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		if err != nil {
+			http.Error(w, "bad id", http.StatusBadRequest)
+			return
+		}
+		d, err := store.DtcScanByID(id)
+		if err == nil && d == nil {
+			http.Error(w, "no such scan", http.StatusNotFound)
+			return
+		}
+		reply(w, d, err)
+	})
+	mux.HandleFunc("DELETE /api/dtc-scans/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		if err != nil {
+			http.Error(w, "bad id", http.StatusBadRequest)
+			return
+		}
+		reply(w, nil, store.DeleteDtcScan(id))
 	})
 	// The user's edits of the coding <-> trouble code rules (Rules tab).
 	mux.HandleFunc("GET /api/coding-rules", func(w http.ResponseWriter, r *http.Request) {

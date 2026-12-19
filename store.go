@@ -113,6 +113,9 @@ CREATE TABLE IF NOT EXISTS settings (
 );`); err != nil {
 		return err
 	}
+	if err := migrateCars(db); err != nil {
+		return err
+	}
 	// Version 1 stored per-bit labels in "labels" with a "bit" column (-1 = whole byte).
 	var oldSchema int
 	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('labels') WHERE name='bit'`).Scan(&oldSchema); err != nil {

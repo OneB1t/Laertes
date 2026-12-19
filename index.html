@@ -119,6 +119,8 @@ input[type=text]:focus { outline:1px solid var(--accent); }
 .units tbody.unit { cursor:pointer; }
 .units tbody.unit.known td { color:var(--on); }
 .units tbody.unit.absent td { color:var(--muted); }
+.bar details.inline { display:inline-block; position:relative; }
+.bar details.inline > div { white-space:nowrap; }
 .chip.gwchip { border-color:var(--chg); color:var(--chg); font-family:system-ui, sans-serif; }
 .units tbody.ugrp td { font:bold 12px system-ui, sans-serif; color:var(--muted); padding:8px 4px 3px; border-bottom:1px solid var(--line); }
 .units tbody.ugrp[onclick] { cursor:pointer; }
@@ -397,6 +399,7 @@ button.exp { border-color:var(--chg); color:var(--chg); }
       <button class="op" id="retroStartBtn" onclick="retrofitStart()" title="Scan the car, then group all following changes under one name and ignore the faults found now">Start retrofit…</button>
       <span class="status" id="unitsMsg"></span></div>
     <div id="retroBar"></div>
+    <div id="carNote"></div>
     <div class="meta"><button class="cp" title="Copy the unit list" onclick="copyEl(this.parentElement.nextElementSibling)">⧉ Copy list</button></div>
     <table class="unitlist"><thead><tr><th>Address</th><th>Unit</th><th>State</th><th>DTCs</th></tr></thead><tbody id="unitRows"></tbody></table>
   </div>
@@ -556,6 +559,17 @@ button.exp { border-color:var(--chg); color:var(--chg); }
       to the list with a <b>gateway</b> tag, named as the gateway names it, and identified like the others. ODIS may refuse it or
       read it without its descriptions; loading the car's right project (the Vehicles tab tells which) fixes that. A <b>!</b> in
       the DTC column means the gateway says the unit has stored faults, before its event memory was read.</dd>
+    <dt>Remembered cars</dt>
+    <dd>Laertes keeps what it learns about each car in <code>laertes.db</code>, by its VIN (or by the vehicle project when ODIS knows
+      no VIN): which units answered, their identification and their last fault memory read, and the units only the gateway lists.
+      When the same car is connected again the list is filled at once and detection only checks what is missing. The line over the
+      list names the car and since when it is remembered; <b>forget</b> deletes it. Every <b>Scan all unit DTCs</b> is stored too:
+      the first scan of a visit marks faults new or gone against the car's last stored scan, <b>Compare with</b> picks any other
+      stored scan (e.g. last week's), and <b>Earlier scans</b> opens one (read only).</dd>
+    <dt>Wrong vehicle project</dt>
+    <dd>After detection Laertes checks the loaded ODIS project against the car: when ODIS's vehicle tables put the car's VIN in another
+      project, or several units the gateway lists are missing from it, a warning over the list says so, with <b>Load …</b> to load the
+      right project in ODIS (the units are then detected again).</dd>
     <dt>Automatic detection</dt>
     <dd>When the bridge connects with a vehicle project, again when the project changes, the bridge reconnects or the
       <b>Ignition</b> is switched on, Laertes reads the unit list and detects the units in the background, as <b>Detect units</b>
@@ -1449,6 +1463,7 @@ async function pingBridge() {
       veh.title = v.project ? `Vehicle project loaded in ODIS. Every unit, trouble code and coding definition Laertes shows comes from ${v.project}.` : 'No vehicle project loaded in ODIS';
       renderProjectNotes();
       autoProjectLinks(v.project || '');
+      ensureCar(v.project || '');
       autoDetectUnits(v.project || '');
     } catch (e) { veh.hidden = true; }
     try {
@@ -1466,7 +1481,7 @@ async function pingBridge() {
     veh.hidden = true;
     renderOdisVersion(o, null);
     if (linksBuild) linksBuild.cancelled = true;
-    stopAutoDetect(); redetectUnits();
+    stopAutoDetect(); redetectUnits(); carOpening = null;
     // Laertes may be starting the bridge itself (ODIS in the background, see odis.go).
     $('#startBridge').hidden = $('#startVirtual').hidden = o.state === 'starting';
     if (o.state === 'starting') { el.className = 'conn wait'; el.title = 'Laertes is starting ODIS and the bridge macro.' + (o.product === 'OS' ? '\n\nODIS-S: accept the disclaimer dialog in the ODIS-S window — the bridge connects only after you do.' : ''); startTimer(o); }
@@ -2355,8 +2370,7 @@ async function loadUnits() {
     const known = units.filter(u => u.state && u.state !== 'NOT_READ' && u.swpnr && u.swpnr !== '---').length;
     unitsStatus(`${units.length} units from the ${source}, ${known} identified`);
   } catch (e) { units = units || []; unitsStatus(e.message, true); }
-  addGatewayUnits();
-  units.forEach(u => { const f = unitScan[u.id] && unitScan[u.id].faults; if (f) countFaults(u, f); });
+  applyScans();
   const sel = selAddr && units.find(u => u.id === selAddr);
   if (sel && sel.index !== unitSel) { unitSel = sel.index; unitPath = []; unitReport = null; }
   else if (!sel) unitSel = null;
@@ -2395,7 +2409,7 @@ const responded = u => { const r = scanOf(u.id).responded; return r === undefine
 function markResponded(u, ok) { scanOf(u.id).responded = ok; }
 // Records a fresh fault-memory read of the unit at addr and updates its count in the list.
 function markFaults(addr, faults) {
-  const sc = scanOf(addr); sc.faults = faults; sc.responded = true;
+  const sc = scanOf(addr); sc.faults = faults; sc.faultsAt = new Date().toISOString(); sc.responded = true;
   const u = (units || []).find(u => u.id === addr);
   if (u) { countFaults(u, faults); renderUnitList(); }
 }
@@ -2405,12 +2419,134 @@ function countFaults(u, faults) {
 }
 function dtcCell(u) {
   if (u.dtcs === null || u.dtcs === undefined) return '';
-  const d = scanOf(u.id).delta;
-  return `${u.dtcs}${u.oldDtcs ? ` <span class="old" title="faults from before the retrofit, ignored">+${u.oldDtcs}</span>` : ''}${d && (d.added.length || d.removed.length)
+  const sc = scanOf(u.id), d = sc.delta;
+  return `<span title="${sc.faultsAt ? 'Fault memory read ' + esc(new Date(sc.faultsAt).toLocaleString()) : ''}">${u.dtcs}</span>${u.oldDtcs ? ` <span class="old" title="faults from before the retrofit, ignored">+${u.oldDtcs}</span>` : ''}${d && (d.added.length || d.removed.length)
     ? `<span class="delta" title="since the previous DTC scan">${d.added.length ? `<span class="up">+${d.added.length}</span>` : ''} ${d.removed.length ? `<span class="down">−${d.removed.length}</span>` : ''}</span>` : ''}`;
 }
 
 const known = v => v && v !== '---' ? v : '';
+
+// --- Cars: what Laertes learned about a car, kept between visits (cars.go) ----------------
+// Per car (its VIN, or "project:<name>" when ODIS knows none): per unit whether it answered, the
+// identification Laertes read and its last fault memory read, and the units only the gateway
+// lists. Restored when the bridge connects with that car, saved a moment after every change.
+const IDENT_KEYS = ['swpnr', 'swver', 'hwpnr', 'hwver', 'variant', 'system', 'state'];
+let carNow = null;      // {key, vin, project, savedAt, restored} of the car Laertes keeps state for
+let carOpening = null;  // {project, promise} of the last ensureCar
+let carSaved = '', carTimer = null, carScans = [];
+function ensureCar(project) {
+  if (!project) return Promise.resolve();
+  if (carOpening && carOpening.project === project) return carOpening.promise;
+  const o = carOpening = {project};
+  o.promise = (async () => {
+    vehicleVin = undefined;
+    const vin = await getVin(), key = vin || 'project:' + project;
+    if (carNow && carNow.key === key) { carNow.project = project; return; }
+    // Another car: what Laertes learned about the previous one is not this one's.
+    for (const k of Object.keys(unitScan)) delete unitScan[k];
+    for (const k of Object.keys(dtcSnap)) delete dtcSnap[k];
+    gwExtra = []; dtcBase = null; projAdvice = null;
+    let st = {};
+    try { st = await api('GET', '/api/cars/' + encodeURIComponent(key)) || {}; } catch (e) {}
+    for (const [addr, s] of Object.entries(st.units || {})) Object.assign(scanOf(addr), s);
+    gwExtra = st.gwExtra || [];
+    carNow = {key, vin, project, savedAt: st.savedAt || '', restored: Object.keys(st.units || {}).length};
+    carSaved = JSON.stringify(carStateOf());
+    try { carScans = await api('GET', `/api/cars/${encodeURIComponent(key)}/dtc-scans`) || []; } catch (e) { carScans = []; }
+    if (units) { applyScans(); renderUnitList(); }
+  })();
+  return o.promise;
+}
+// Applies what Laertes learned (identification, faults, gateway-only units) to a fresh unit list.
+function applyScans() {
+  if (!units) return;
+  addGatewayUnits();
+  for (const u of units) {
+    const sc = unitScan[u.id]; if (!sc) continue;
+    if (sc.ident && !known(u.swpnr)) Object.assign(u, sc.ident);
+    if (sc.faults) countFaults(u, sc.faults);
+  }
+}
+function carStateOf() {
+  const us = {};
+  for (const [addr, sc] of Object.entries(unitScan)) {
+    const s = {};
+    for (const k of ['responded', 'ident', 'faults', 'faultsAt']) if (sc[k] !== undefined) s[k] = sc[k];
+    if (Object.keys(s).length) us[addr] = s;
+  }
+  return {units: us, gwExtra};
+}
+function saveCarSoon() {
+  if (!carNow) return;
+  clearTimeout(carTimer);
+  carTimer = setTimeout(async () => {
+    const c = carNow; if (!c) return;
+    const st = carStateOf(), js = JSON.stringify(st);
+    if (js === carSaved) return;
+    try {
+      const savedAt = new Date().toISOString();
+      await api('PUT', '/api/cars/' + encodeURIComponent(c.key), {project: c.project, state: {...st, vin: c.vin, savedAt}});
+      carSaved = js; c.savedAt = savedAt;
+    } catch (e) {}
+  }, 2000);
+}
+async function forgetCar() {
+  const c = carNow; if (!c) return;
+  if (!confirm(`Forget what Laertes remembers about ${c.vin || c.project}: the units found, their identification, faults and ${carScans.length} DTC scan${carScans.length === 1 ? '' : 's'}?`)) return;
+  try { await api('DELETE', '/api/cars/' + encodeURIComponent(c.key)); } catch (e) { toast(e.message, true); return; }
+  for (const k of Object.keys(unitScan)) delete unitScan[k];
+  for (const k of Object.keys(dtcSnap)) delete dtcSnap[k];
+  gwExtra = []; carScans = []; dtcBase = null; carSaved = JSON.stringify(carStateOf());
+  if (units) units = units.filter(u => !u.gw);
+  await loadUnits();
+}
+// The line over the unit list: which car, since when Laertes remembers it, and whether the loaded
+// ODIS project fits it (projAdvice).
+function renderCarNote() {
+  const el = $('#carNote'); if (!el) return;
+  const c = carNow;
+  const when = c && c.savedAt ? new Date(c.savedAt).toLocaleString() : '';
+  el.innerHTML = (c ? `<div class="meta" title="Laertes keeps the units found, their identification and faults per car, in laertes.db">🚗 ${esc(c.vin || 'no VIN (' + c.project + ')')}
+      ${when ? `· remembered since ${esc(when)}` : '· seen for the first time'}${carScans.length ? ` · ${carScans.length} DTC scan${carScans.length === 1 ? '' : 's'} <a href="#" onclick="dtcOpenScan(${carScans[0].id}); return false" title="Open the latest stored DTC scan">open last</a>` : ''}
+      ${when || carScans.length ? ` · <a href="#" onclick="forgetCar(); return false" title="Delete what Laertes remembers about this car">forget</a>` : ''}</div>` : '')
+    + (projAdvice ? `<div class="warnbox">⚠ ${esc(projAdvice.text)}
+      ${(projAdvice.projects || []).map(p => `<button class="op" title="Load this vehicle project in ODIS and detect the units again" onclick="loadProject('${esc(jsStr(p))}')">Load ${esc(p)}</button>`).join(' ')}
+      <a href="#" onclick="showTab('vehicles'); return false">Vehicles tab</a> · <a href="#" onclick="projAdvice = null; renderCarNote(); return false">dismiss</a></div>` : '');
+}
+
+// --- Does the loaded ODIS project fit the car? ----------------------------------------------
+// ODIS's vehicle tables name the projects of the car's VIN; when the loaded one is not among them,
+// or several units the gateway lists are missing from it, Laertes says so and offers the right one.
+let projAdvice = null;  // {text, projects} or null
+async function checkProject(project) {
+  projAdvice = null;
+  if (!project) return;
+  const vin = carNow && carNow.vin;
+  let hits = [];
+  if (vin) {
+    const p = settings.odisProduct === 'OS' ? 'OS' : 'OE';
+    if (!vdb || vdbProduct !== p) { try { vdb = await api('GET', '/api/vehicles?product=' + p); vdbProduct = p; } catch (e) { vdb = null; } }
+    if (vdb) hits = vinProjects(vin).hits;
+  }
+  const names = [...new Set(hits.map(x => x.project))];
+  const base = s => String(s).replace(/-[A-Z]{2}$/, '');
+  if (names.length && !names.some(n => n === project || base(n) === base(project))) {
+    projAdvice = {text: `ODIS's vehicle tables put this car (VIN ${vin}) in ${names.join(' or ')}, but ${project} is loaded: units, trouble codes and coding definitions may be missing or wrong.`,
+      projects: [...new Set(hits.filter(x => !x.pr).map(x => x.project))].slice(0, 3)};
+  } else if (gwExtra.length >= 2) {
+    projAdvice = {text: `${gwExtra.length} units the gateway lists are not in ${project} (${gwExtra.map(c => addrText(c.addr) + (c.name ? ' ' + c.name : '')).join(', ')}): the car may need another vehicle project${vin ? '' : ' — ODIS knows no VIN, so check it in the Vehicles tab'}.`,
+      projects: names.filter(n => n !== project).slice(0, 3)};
+  }
+  renderCarNote();
+}
+function loadProject(p) {
+  op('Loading vehicle project', async () => {
+    const res = await bridge({action: 'set_vehicle_project', project: p});
+    settings.odisProject = p; saveSettings();
+    projAdvice = null;
+    toast(`Vehicle project ${res.project || p} loaded (${res.ecu_count ?? '?'} units); detecting the units again.`);
+  }).then(() => pingBridge());
+}
 
 // One line of what ODIS identified about a unit: system · protocol · HW · SW · ODX variant.
 function unitFacts(u, plain) {
@@ -2449,7 +2585,7 @@ function shownUnits() {
 }
 function toggleAbsent() { unitPrefs.showAbsent = !unitPrefs.showAbsent; renderUnitList(); }
 function renderUnitList() {
-  saveUnitPrefs();
+  saveUnitPrefs(); saveCarSoon(); renderCarNote();
   const table = $('table.unitlist');
   table.querySelectorAll('tbody.unit, tbody.ugrp').forEach(b => b.remove());
   const row = u => {
@@ -8858,6 +8994,7 @@ function quickScan() {
     const d = await detectUnits(o, (t, i, n) => opLabel(`Detect units${n ? ` ${i}/${n}` : ''}: ${t}`), true);
     if (d.err) { unitsStatus(`Detect units: the gateway ${d.gwAddr} did not answer (${d.err}). Ignition on? On a bench without gateway use Scan all.`, true); return; }
     unitsStatus(`Detect units${o.cancelled ? ' (stopped)' : ''}: ${detectSummary(d)}`);
+    checkProject(carNow ? carNow.project : settings.odisProject);
     if (!d.comps.length) showReport({title: 'Gateway component list (not understood)', text: JSON.stringify(d.res, null, 2), file: 'Gateway-list'});
     else showReport(detectReport(d));
   });
@@ -8882,6 +9019,7 @@ async function autoDetectUnits(project) {
     await idleFor(o);
     if (o.cancelled) return;
     await loadUnits();
+    await ensureCar(project);
     if (!(units || []).length || o.cancelled) return;
     const d = await detectUnits(o, (t, i, n) => { o.text = t; o.done = i || 0; o.total = n || 0; renderDetectState(); }, false);
     const msg = d.err ? `the gateway ${d.gwAddr} did not answer (${d.err}). Ignition on? Switch it on and press Detect units; on a bench use Scan all.`
@@ -8890,6 +9028,7 @@ async function autoDetectUnits(project) {
     entry.kind = d.err ? 'err' : d.cancelled ? 'stop' : 'ok';
     entry.text = 'Detecting units: ' + msg;
     renderUnitDetail();
+    if (!d.err) checkProject(project);
   } catch (e) { entry.kind = 'err'; entry.text = 'Detecting units: ' + e.message; }
   finally {
     if (entry.kind === 'run') entry.kind = 'stop';
@@ -8948,10 +9087,22 @@ function gatewayComponents(res) {
 // Every press compares each unit's faults with the press before, so new and cleared faults
 // show as +n / −n in the list and in the summary. Faults from before a retrofit do not count.
 const dtcSnap = {};
+// What dtcSnap holds: the stored scan it came from ({id, at}), or null (none yet, or this session's).
+let dtcBase = null;
+const fmtAt = at => at ? new Date(at).toLocaleString() : '';
+// The units of a stored scan as dtcSnap holds them: address → faults (not the pre-retrofit ones).
+const scanSnap = data => Object.fromEntries(((data && data.units) || []).filter(x => x.faults).map(x => [x.addr, x.faults.filter(d => !isOld(x.addr, d))]));
+const dtcDelta = (now, prev) => prev ? {added: now.filter(d => !prev.some(p => dtcKey(p) === dtcKey(d))), removed: prev.filter(p => !now.some(d => dtcKey(d) === dtcKey(p)))} : null;
+async function storedScan(id) { return api('GET', '/api/dtc-scans/' + id); }
 function scanAllDtcs() {
   op('Scan all unit DTCs', async o => {
     const list = scanList(), lines = [], groups = [];
     let total = 0, added = 0, removed = 0, failed = 0, compared = 0, i = 0;
+    // The first scan after a visit compares with the car's last stored scan.
+    if (carNow && !Object.keys(dtcSnap).length && carScans.length) {
+      try { const last = await storedScan(carScans[0].id); Object.assign(dtcSnap, scanSnap(last.data)); dtcBase = {id: last.id, at: last.at}; } catch (e) {}
+    }
+    const base = dtcBase;
     for (const u of list) {
       if (o.cancelled) break;
       opLabel(`DTC scan ${++i}/${list.length}: ${u.id} ${u.sname || ''}`);
@@ -8959,21 +9110,80 @@ function scanAllDtcs() {
       if (r.err) { markResponded(u, false); failed++; renderUnitList(); groups.push({u, err: r.err}); continue; }
       const now = r.faults.filter(d => !isOld(u.id, d)), prev = dtcSnap[u.id], sc = scanOf(u.id);
       total += now.length;
-      sc.delta = prev ? {added: now.filter(d => !prev.some(p => dtcKey(p) === dtcKey(d))), removed: prev.filter(p => !now.some(d => dtcKey(d) === dtcKey(p)))} : null;
+      sc.delta = dtcDelta(now, prev);
       dtcSnap[u.id] = now;
       if (sc.delta) { compared++; added += sc.delta.added.length; removed += sc.delta.removed.length; }
       groups.push({u, faults: r.faults, delta: sc.delta});
-      if (now.length || (sc.delta && sc.delta.removed.length)) {
-        lines.push(`${u.id} ${u.sname || ''}: ${now.length} fault${now.length === 1 ? '' : 's'}`);
-        now.forEach(d => lines.push(`   ${sc.delta && sc.delta.added.includes(d) ? 'NEW  ' : '     '}${d.code} ${d.text} (${activeText(d)})`));
-        (sc.delta ? sc.delta.removed : []).forEach(d => lines.push(`   GONE ${d.code} ${d.text}`));
-      }
       renderUnitList();
     }
-    const summary = `${total} fault${total === 1 ? '' : 's'} in ${i - failed} units${compared ? ` · ${added} new, ${removed} gone since the previous scan` : ''}${failed ? ` · ${failed} did not answer` : ''}${retrofit ? ' · faults from before the retrofit ignored' : ''}${o.cancelled ? ' (stopped)' : ''}`;
+    const since = base ? `the scan of ${fmtAt(base.at)}` : 'the previous scan';
+    const summary = `${total} fault${total === 1 ? '' : 's'} in ${i - failed} units${compared ? ` · ${added} new, ${removed} gone since ${since}` : ''}${failed ? ` · ${failed} did not answer` : ''}${retrofit ? ' · faults from before the retrofit ignored' : ''}${o.cancelled ? ' (stopped)' : ''}`;
     unitsStatus('DTC scan: ' + summary);
-    showReport({title: 'Scan all unit DTCs', summary, groups, text: [`DTC scan ${new Date().toLocaleString()}: ${summary}`, '', ...lines].join('\n'), file: 'DTC-scan'});
+    const r = {title: 'Scan all unit DTCs', summary, groups, file: 'DTC-scan', at: new Date().toISOString(), base};
+    r.text = dtcScanText(r);
+    // Kept with the car, to compare with later (or earlier) scans.
+    if (carNow && !o.cancelled) {
+      try {
+        const data = {units: groups.map(g => g.err ? {addr: g.u.id, name: g.u.sname || '', err: g.err} : {addr: g.u.id, name: g.u.sname || '', faults: g.faults})};
+        const res = await api('POST', `/api/cars/${encodeURIComponent(carNow.key)}/dtc-scans`, {at: r.at, summary, faults: total, data});
+        r.scanId = res.id; dtcBase = {id: res.id, at: r.at};
+        carScans = await api('GET', `/api/cars/${encodeURIComponent(carNow.key)}/dtc-scans`) || [];
+      } catch (e) { toast('The DTC scan was not stored: ' + e.message, true); }
+    }
+    showReport(r);
   });
+}
+// The text log of a DTC scan report, from its groups and their deltas.
+function dtcScanText(r) {
+  const lines = [`DTC scan ${fmtAt(r.at) || new Date().toLocaleString()}: ${r.summary}`, ''];
+  if (r.base) lines.splice(1, 0, `Compared with the scan of ${fmtAt(r.base.at)}`);
+  for (const g of r.groups || []) {
+    if (g.err) { lines.push(`${g.u.id} ${g.u.sname || ''}: did not answer (${g.err})`); continue; }
+    const now = g.faults.filter(d => !isOld(g.u.id, d)), dl = g.delta;
+    if (!now.length && !(dl && dl.removed.length)) continue;
+    lines.push(`${g.u.id} ${g.u.sname || ''}: ${now.length} fault${now.length === 1 ? '' : 's'}`);
+    now.forEach(d => lines.push(`   ${dl && dl.added.some(x => dtcKey(x) === dtcKey(d)) ? 'NEW  ' : '     '}${d.code} ${d.text} (${activeText(d)})`));
+    (dl ? dl.removed : []).forEach(d => lines.push(`   GONE ${d.code} ${d.text}`));
+  }
+  return lines.join('\n');
+}
+// Compares the shown DTC scan report with another stored scan of the car ('' = with none).
+async function dtcCompareWith(id) {
+  const r = unitReport; if (!r || !r.groups) return;
+  let snap = null, base = null;
+  if (id) {
+    try { const s = await storedScan(id); snap = scanSnap(s.data); base = {id: s.id, at: s.at}; }
+    catch (e) { toast(e.message, true); return; }
+  }
+  for (const g of r.groups) if (g.faults) g.delta = snap ? dtcDelta(g.faults.filter(d => !isOld(g.u.id, d)), snap[g.u.id]) : null;
+  r.base = base;
+  const t = r.groups.reduce((a, g) => g.delta ? [a[0] + g.delta.added.length, a[1] + g.delta.removed.length] : a, [0, 0]);
+  r.summary = r.summary.replace(/ · \d+ new, \d+ gone since [^·]*|$/, base ? ` · ${t[0]} new, ${t[1]} gone since the scan of ${fmtAt(base.at)}` : '').replace(/\s+$/, '');
+  r.text = dtcScanText(r);
+  renderUnitDetail();
+}
+// Opens a stored DTC scan of the car as a report (read only: no Clear buttons).
+async function dtcOpenScan(id) {
+  let s;
+  try { s = await storedScan(id); } catch (e) { toast(e.message, true); return; }
+  const groups = ((s.data && s.data.units) || []).map(x => {
+    const u = (units || []).find(v => v.id === x.addr) || {id: x.addr, sname: x.name, index: -1};
+    return x.err ? {u, err: x.err} : {u, faults: x.faults, delta: null};
+  });
+  const r = {title: `DTC scan of ${fmtAt(s.at)}`, summary: s.summary.replace(/ · \d+ new, \d+ gone since [^·]*/, ''), groups, file: 'DTC-scan', at: s.at, scanId: s.id, old: true, base: null};
+  r.text = dtcScanText(r);
+  showReport(r);
+}
+// The stored scans to compare a report with, and to open: a bar over the car's fault list.
+function dtcScansBar(r) {
+  if (!carNow || !carScans.length) return '';
+  const others = carScans.filter(s => s.id !== r.scanId);
+  if (!others.length) return '';
+  return `<div class="bar"><label title="Mark faults new or gone against another stored scan of this car">Compare with
+      <select onchange="dtcCompareWith(this.value)"><option value="">— nothing —</option>${others.map(s =>
+        `<option value="${s.id}" ${r.base && r.base.id === s.id ? 'selected' : ''}>${esc(fmtAt(s.at))} · ${s.faults} fault${s.faults === 1 ? '' : 's'}</option>`).join('')}</select></label>
+    <details class="inline"><summary>Earlier scans (${others.length})</summary>${others.map(s =>
+      `<div><a href="#" onclick="dtcOpenScan(${s.id}); return false">${esc(fmtAt(s.at))}</a> <span class="meta">${esc(s.summary)}</span></div>`).join('')}</details></div>`;
 }
 function fullScan() { op('Full scan', async o => showReport(await fullScanRun(scanList(), o))); }
 function fullScanUnit() {
@@ -9068,12 +9278,12 @@ const reportTexts = [];
 function showReport(r) { unitReport = r; showTab('units'); renderUnitDetail(); }
 function reportHTML(r, close = 'unitReport = null; renderUnitDetail()') {
   const id = reportTexts.push(r) - 1;
-  const withFaults = (r.groups || []).filter(g => g.faults && g.faults.some(d => !isOld(g.u.id, d)));
+  const withFaults = r.old ? [] : (r.groups || []).filter(g => g.faults && g.faults.some(d => !isOld(g.u.id, d)));
   return `<h1>${esc(r.title)}</h1>
     <div class="bar">${copyBtn(r.text, 'Copy the log')}<button title="Save this report as a text file" onclick="downloadReport(${id})">Download .txt</button>
       ${withFaults.length ? `<button class="op warn" title="Clear the fault memory of every unit listed with faults, one after another" onclick="carClearDtcs()">Clear all DTCs (${withFaults.length} unit${withFaults.length === 1 ? '' : 's'})…</button>` : ''}
       <button onclick="${close}">Close</button></div>
-    ${r.groups ? carDtcHTML(r) + `<details class="rawjson"><summary>Text log</summary><pre class="report">${esc(r.text)}</pre></details>` : `<pre class="report">${esc(r.text)}</pre>`}`;
+    ${r.groups ? dtcScansBar(r) + carDtcHTML(r) + `<details class="rawjson"><summary>Text log</summary><pre class="report">${esc(r.text)}</pre></details>` : `<pre class="report">${esc(r.text)}</pre>`}`;
 }
 // The whole car's faults, as a DTC reader lists them: a group per unit with faults, headed by its
 // address and name and its own Clear button, the faults as rows (dtcRowHTML; new since the
@@ -9086,11 +9296,12 @@ function carDtcHTML(r) {
   const group = (g, gi) => {
     const now = g.faults.filter(d => !isOld(g.u.id, d)).sort(dtcOrder), act = now.filter(d => d.active).length;
     const isNew = d => g.delta && g.delta.added.some(x => dtcKey(x) === dtcKey(d));
+    const since = r.base ? `the scan of ${fmtAt(r.base.at)}` : 'the previous scan';
     return `<div class="dtcgroup"><h3><a href="#" onclick="selectUnit(${g.u.index}); return false" title="Open this unit">${unitName(g.u)}</a>
         <span class="meta">${now.length} fault${now.length === 1 ? '' : 's'}${act ? `, <b class="bad">${act} active</b>` : ''}</span>
-        <button class="op warn" title="Clear the fault memory of this unit, then read it again" onclick="carClearDtcs('${esc(jsStr(g.u.id))}')">Clear DTC codes</button></h3>
-      ${DTC_HEAD}${now.map((d, i) => dtcRowHTML(d, g.u.id, null, `car${gi}_${i}`, isNew(d) ? '<span class="chip new" title="Not there at the previous scan">NEW</span>' : '')).join('')}
-      ${(g.delta ? g.delta.removed : []).map(d => `<div class="gone" title="Gone since the previous scan">${esc(d.code)} ${esc(d.text)}</div>`).join('')}</div>`;
+        ${r.old ? '' : `<button class="op warn" title="Clear the fault memory of this unit, then read it again" onclick="carClearDtcs('${esc(jsStr(g.u.id))}')">Clear DTC codes</button>`}</h3>
+      ${DTC_HEAD}${now.map((d, i) => dtcRowHTML(d, g.u.id, null, `car${gi}_${i}`, isNew(d) ? `<span class="chip new" title="Not there at ${esc(since)}">NEW</span>` : '')).join('')}
+      ${(g.delta ? g.delta.removed : []).map(d => `<div class="gone" title="Gone since ${esc(since)}">${esc(d.code)} ${esc(d.text)}</div>`).join('')}</div>`;
   };
   return `<div class="meta">${esc(r.summary || '')}</div>${faulty.length ? '' : '<div class="status">No stored faults.</div>'}
     ${faulty.map(group).join('')}
@@ -10091,6 +10302,7 @@ function applyIdent(u, res) {
   set('hwpnr', g('Param_VWECUHardwNumbe')); set('hwver', g('Param_VWECUHardwVersiNumbe'));
   set('variant', g('Param_ASAMODXFileIdent')); set('system', g('Param_VWSysteNameOrEnginType'));
   if (known(u.swpnr) && (!u.state || u.state === 'NOT_READ')) u.state = 'IDENTIFIED';
+  scanOf(u.id).ident = Object.fromEntries(IDENT_KEYS.filter(k => u[k] !== undefined).map(k => [k, u[k]]));
   markResponded(u, true);
   renderUnitList();
 }
@@ -10352,16 +10564,21 @@ async function loadVehiclesTab() {
   }
   renderVehicles();
 }
+// The ODIS projects a VIN belongs to, from ODIS's vehicle tables (vdb loaded).
+function vinProjects(vin) {
+  const wmi = vin.slice(0, 3), type = vin.slice(6, 8), year = vin[9];
+  const tables = vdb.wmi[wmi] || [];
+  let hits = vehMatch(tables, type, year);
+  // A type listed only in the other protocol's table (KWP ↔ UDS) of the same brand.
+  if (!hits.length) hits = vehMatch(tables.map(t => t.replace(/_(KWP|UDS)$/, (m, p) => p === 'KWP' ? '_UDS' : '_KWP')).filter(t => vdb.tables[t] && !tables.includes(t)), type, year);
+  return {wmi, type, year, tables, hits};
+}
 function vehResolve(vin) {
   vin = (vin || '').replace(/\s+/g, '').toUpperCase();
   vehVin = vin;
   if (!/^[A-HJ-NPR-Z0-9]{17}$/.test(vin)) { vehRes = {error: 'A VIN has exactly 17 characters: digits and letters without I, O and Q.'}; renderVehicles(); return; }
-  const wmi = vin.slice(0, 3), type = vin.slice(6, 8), year = vin[9];
-  let tables = vdb.wmi[wmi] || [];
-  let hits = vehMatch(tables, type, year);
-  // A type listed only in the other protocol's table (KWP ↔ UDS) of the same brand.
-  if (!hits.length) hits = vehMatch(tables.map(t => t.replace(/_(KWP|UDS)$/, (m, p) => p === 'KWP' ? '_UDS' : '_KWP')).filter(t => vdb.tables[t] && !tables.includes(t)), type, year);
-  vehRes = {vin, wmi, type, year, tables, hits, hitTables: [...new Set(hits.map(h => h.table))]};
+  const r = vinProjects(vin);
+  vehRes = {vin, ...r, hitTables: [...new Set(r.hits.map(h => h.table))]};
   renderVehicles();
 }
 async function vehFromCar() {
