@@ -119,6 +119,7 @@ input[type=text]:focus { outline:1px solid var(--accent); }
 .units tbody.unit { cursor:pointer; }
 .units tbody.unit.known td { color:var(--on); }
 .units tbody.unit.absent td { color:var(--muted); }
+.chip.gwchip { border-color:var(--chg); color:var(--chg); font-family:system-ui, sans-serif; }
 .units tbody.ugrp td { font:bold 12px system-ui, sans-serif; color:var(--muted); padding:8px 4px 3px; border-bottom:1px solid var(--line); }
 .units tbody.ugrp[onclick] { cursor:pointer; }
 .units tbody.ugrp[onclick]:hover td { color:var(--accent); }
@@ -550,6 +551,11 @@ button.exp { border-color:var(--chg); color:var(--chg); }
     <dd>Units found in the car come first (<i>In this car</i>), then those not checked yet, then, folded, <i>Not in this car</i>:
       units of the ODIS project the gateway does not list or that did not answer. Click that line to show or hide them. The scans
       work on the units you see, so folded units are skipped; unfold them to scan them too.</dd>
+    <dt>Units only the gateway knows</dt>
+    <dd>A unit the gateway lists that the ODIS vehicle project does not have (a retrofit, or a car of another model year) is added
+      to the list with a <b>gateway</b> tag, named as the gateway names it, and identified like the others. ODIS may refuse it or
+      read it without its descriptions; loading the car's right project (the Vehicles tab tells which) fixes that. A <b>!</b> in
+      the DTC column means the gateway says the unit has stored faults, before its event memory was read.</dd>
     <dt>Automatic detection</dt>
     <dd>When the bridge connects with a vehicle project, again when the project changes, the bridge reconnects or the
       <b>Ignition</b> is switched on, Laertes reads the unit list and detects the units in the background, as <b>Detect units</b>
@@ -2349,11 +2355,35 @@ async function loadUnits() {
     const known = units.filter(u => u.state && u.state !== 'NOT_READ' && u.swpnr && u.swpnr !== '---').length;
     unitsStatus(`${units.length} units from the ${source}, ${known} identified`);
   } catch (e) { units = units || []; unitsStatus(e.message, true); }
+  addGatewayUnits();
   units.forEach(u => { const f = unitScan[u.id] && unitScan[u.id].faults; if (f) countFaults(u, f); });
   const sel = selAddr && units.find(u => u.id === selAddr);
   if (sel && sel.index !== unitSel) { unitSel = sel.index; unitPath = []; unitReport = null; }
   else if (!sel) unitSel = null;
   renderUnitList(); renderUnitDetail();
+}
+
+// Units the gateway lists that the ODIS project does not have (e.g. a retrofitted unit, or one of
+// another model year), by address: {addr, name, ok, dtc}. They join the unit list as units of
+// their own (gw: true), named from the gateway's list, so they can be identified and opened like
+// the others; ODIS may refuse units it has no description of, and then says so.
+let gwExtra = [];
+const hex4 = n => '0x' + n.toString(16).toUpperCase().padStart(4, '0');
+function addGatewayUnits() {
+  if (!units) return;
+  for (const c of gwExtra) {
+    const id = hex4(c.addr);
+    let u = units.find(x => parseInt(x.id, 16) === c.addr);
+    if (u && !u.gw) continue;
+    if (!u) {
+      u = {index: Math.max(-1, ...units.map(x => x.index)) + 1, id, gw: true, state: '', variant: '', system: '', dtcs: null};
+      units.push(u);
+    }
+    u.sname = c.name || `Unit ${addrText(c.addr)}`;
+    u.repr = `id[${id}] sname[${u.sname}] (listed by the gateway, not in the ODIS project)`;
+    u.gwFaults = c.dtc;
+  }
+  units.sort((a, b) => (parseInt(a.id, 16) || 0) - (parseInt(b.id, 16) || 0));
 }
 
 // What Laertes itself learned about each unit, by address, kept when the list is reloaded:
@@ -2424,10 +2454,10 @@ function renderUnitList() {
   table.querySelectorAll('tbody.unit, tbody.ugrp').forEach(b => b.remove());
   const row = u => {
     const facts = unitFacts(u), pres = unitPresence(u);
-    const state = pres === 'absent' ? 'no answer' : pres === 'unknown' && autoDetect ? 'checking…' : u.state;
+    const state = pres === 'absent' ? 'no answer' : pres === 'unknown' && autoDetect ? 'checking…' : u.gw && !known(u.swpnr) ? 'not in project' : u.state;
     return `<tbody class="unit ${pres} ${u.index === unitSel ? 'sel' : ''} ${known(u.swpnr) ? 'known' : ''}" onclick="selectUnit(${u.index})">
-        <tr><td>${esc(u.id || '')}</td><td class="${u.dtcs ? 'bad' : ''}">${esc(u.sname || u.repr)}</td><td class="small ${pres === 'absent' ? 'bad' : ''}">${esc(state)}</td>
-          <td class="${u.dtcs ? 'bad' : ''}">${dtcCell(u)}</td></tr>
+        <tr><td>${esc(u.id || '')}</td><td class="${u.dtcs ? 'bad' : ''}">${esc(u.sname || u.repr)}${u.gw ? ' <span class="chip gwchip" title="Listed by the gateway but not in the ODIS vehicle project: ODIS may have no description of it">gateway</span>' : ''}</td><td class="small ${pres === 'absent' ? 'bad' : ''}">${esc(state)}</td>
+          <td class="${u.dtcs ? 'bad' : ''}">${dtcCell(u) || (u.gwFaults ? '<span class="bad" title="The gateway says this unit has stored faults: read its event memory or Scan all unit DTCs">!</span>' : '')}</td></tr>
         ${facts ? `<tr class="facts"><td></td><td colspan="3">${facts}</td></tr>` : ''}</tbody>`;
   };
   const l = listedUnits(), g = {here: [], unknown: [], absent: []};
@@ -2677,6 +2707,7 @@ function renderUnitDetail() {
     <div class="facts">${unitFacts(u) || esc(u.state)} ${copyBtn(factsText, 'Copy address, name and identification')}
       · <a href="#" onclick="openInDatabase(); return false">open in unit database</a>
       · <a href="#" onclick="openDtcCatalog(); return false">DTC catalog (offline)</a></div>
+    ${u.gw ? `<div class="warnbox">The gateway lists this unit, but the ODIS vehicle project (${esc(settings.odisProject || 'loaded project')}) has no such unit. ODIS may refuse it or read it without its descriptions. If the car is a different model or year, load its project (the Vehicles tab tells which).</div>` : ''}
     <div class="acts">${UNIT_ACTIONS.map(([, label], i) => `<button class="op" onclick="unitStart(${i})">${esc(label)}</button>`).join('')}
       <button title="Security access (login code) for writes that need elevated access" class="op" onclick="unitLogin()">Login…</button>
       <button class="op" onclick="fullScanUnit()" title="Identification, coding and faults of this unit as a VCDS-style log">Full scan</button>
@@ -8781,11 +8812,15 @@ async function detectUnits(o, step, all) {
   catch (e) { if (gw) { markResponded(gw, false); renderUnitList(); } return {gwAddr, err: e.message}; }
   if (gw) markResponded(gw, true);
   const comps = gatewayComponents(res), byAddr = new Map(comps.map(c => [c.addr, c]));
+  const inProject = new Set((units || []).filter(u => !u.gw).map(u => parseInt(u.id, 16)));
+  gwExtra = comps.filter(c => !inProject.has(c.addr) && c.installed !== false);
+  addGatewayUnits();
   const present = [], absent = [];
   for (const u of units || []) {
     if (gw && u === gw) { present.push(u); continue; }
     if (!comps.length) { present.push(u); continue; }
     const c = byAddr.get(parseInt(u.id, 16));
+    if (c) u.gwFaults = c.dtc;
     if (c && c.ok !== false && c.installed !== false) present.push(u);
     else { markResponded(u, false); absent.push(u); }
   }
@@ -8800,22 +8835,20 @@ async function detectUnits(o, step, all) {
     try { applyIdent(u, await bridge({action: 'read_identification', address: u.id})); ok++; }
     catch (e) { markResponded(u, false); renderUnitList(); }
   }
-  const have = new Set((units || []).map(u => parseInt(u.id, 16)));
-  return {gwAddr, res, comps, present, absent, ok, tried: i, extra: comps.filter(c => !have.has(c.addr)), cancelled: o.cancelled};
+  return {gwAddr, res, comps, present, absent, ok, tried: i, extra: gwExtra, cancelled: o.cancelled};
 }
 // Waits while an operation other than o runs: the background detection gives way to the user.
 async function idleFor(o) { while (busy && busy !== o && !o.cancelled) await sleep(400); }
 function detectReport(d) {
-  const hex4 = n => '0x' + n.toString(16).toUpperCase().padStart(4, '0');
   const yn = v => v === true ? 'yes' : v === false ? 'no' : '?';
   const lines = [`Gateway ${d.gwAddr} component list: ${d.comps.length} units`, '', 'Address\tName\tCommunicating\tInstalled\tFaults',
     ...d.comps.map(c => `${hex4(c.addr)}\t${c.name}\t${yn(c.ok)}\t${yn(c.installed)}\t${yn(c.dtc)}`)];
-  if (d.extra.length) lines.push('', `Not in the ODIS project: ${d.extra.map(c => hex4(c.addr)).join(' ')}`);
+  if (d.extra.length) lines.push('', `Not in the ODIS project (added to the unit list): ${d.extra.map(c => hex4(c.addr) + (c.name ? ' ' + c.name : '')).join(', ')}`);
   lines.push('', 'Raw reply of the gateway:', JSON.stringify(d.res, null, 2));
   return {title: `Detect units: ${d.ok} units identified`, text: lines.join('\n'), file: 'Gateway-list'};
 }
 const detectSummary = d => d.comps.length
-  ? `gateway lists ${d.comps.length} units, ${d.present.length} of the project here, ${d.ok} identified now, ${d.absent.length} not in this car${d.extra.length ? `, ${d.extra.length} not in the ODIS project` : ''}`
+  ? `gateway lists ${d.comps.length} units, ${d.present.length} of the project here, ${d.ok} identified now, ${d.absent.length} not in this car${d.extra.length ? `, ${d.extra.length} more not in the ODIS project (added to the list)` : ''}`
   : `gateway list not readable: ${d.ok} of ${d.tried} units answered`;
 // Detect units (the button): the same as the background detection, identifying every present
 // unit again, with the gateway's list as a report.
